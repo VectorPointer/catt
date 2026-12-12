@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import configparser
 import random
+import signal
 import sys
 import time
 
@@ -14,6 +15,7 @@ from threading import Thread
 from urllib.parse import urlparse
 
 import click
+import requests
 
 from . import __codename__
 from .controllers import CastState
@@ -25,11 +27,21 @@ from .discovery import get_cast_infos
 from .error import CastError
 from .error import CattUserError
 from .error import CliError
+from .hq_stream import FULL_REMUX_WAIT
+from .hq_stream import HLS_CONTENT_TYPE
+from .hq_stream import HLS_MEDIA_INFO
+from .hq_stream import HQStream
 from .http_server import serve_file
+from .mpris import MprisBridge
+from . import instances
+from . import resume as resume_store
+from . import sponsorblock as sponsorblock_api
+from .resume import resume_key
 from .subs_info import SubsInfo
 from .util import echo_json
 from .util import echo_status
 from .util import echo_warning
+from .util import human_time
 from .util import hunt_subtitles
 from .util import is_ipaddress
 
@@ -248,8 +260,65 @@ def cli(ctx, device):
     type=STREAM_TYPE,
     help="Treat as a live stream or fixed-length video (for debugging).",
 )
+@click.option(
+    "-H",
+    "--hq",
+    is_flag=True,
+    help="High quality: combine the separate HD video and audio tracks (YouTube etc.) "
+    "with ffmpeg on this computer and serve them to the Chromecast. "
+    "Bypasses the site's own app, so no ads. Keeps catt running during playback "
+    "(implies --force-default).",
+)
+@click.option(
+    "--resume",
+    is_flag=True,
+    help="Continue from where this video was left the last time it was cast "
+    "(positions are remembered while catt blocks: with -b, -H or local files).",
+)
+@click.option(
+    "--sponsorblock",
+    is_flag=True,
+    help="Skip sponsored segments of YouTube videos, as marked on SponsorBlock "
+    "(needs catt to keep running: -b or -H).",
+)
+@click.option(
+    "--sb-actions",
+    metavar="CAT=ACTION,...",
+    help="What to do with each SponsorBlock category: auto (skip it the first "
+    "time; offer it if you seek back), manual (offer to skip it with the 'next' "
+    "button of media widgets / media keys) or off. Default: sponsor=auto and "
+    "manual for the rest (selfpromo, interaction, intro, outro, preview, hook, "
+    "music_offtopic, filler); 'all=ACTION' sets every category.",
+)
 @click.pass_obj
-def cast(
+def cast(settings, **kwargs):
+    try:
+        _cast(settings, **kwargs)
+    except Superseded:
+        click.echo("Replaced by a newer cast on this device.")
+    finally:
+        if _RUN["device_id"]:
+            instances.release(_RUN["device_id"])
+
+
+class Superseded(Exception):
+    """A newer catt process took over the device before we started playing."""
+
+
+# State of this process' cast, shared with signal handlers.
+_RUN = {"device_id": None, "playing": False, "superseded_at": None}
+# Once superseded while playing, keep serving our video until the new one
+# replaces it on the device, but no longer than this.
+SUPERSEDE_GRACE = 120
+
+
+def _on_superseded(signum, frame):
+    if not _RUN["playing"]:
+        raise Superseded()
+    _RUN["superseded_at"] = time.monotonic()
+
+
+def _cast(
     settings,
     video_url: str,
     subtitles,
@@ -263,10 +332,14 @@ def cast(
     volume: int,
     stream_type: str,
     block: bool = False,
+    hq: bool = False,
+    resume: bool = False,
+    sponsorblock: bool = False,
+    sb_actions: str = None,
 ):
-    controller = "default" if force_default or ytdl_option else None
+    controller = "default" if force_default or ytdl_option or hq else None
     playlist_playback = False
-    st_thr = su_thr = subs = None
+    st_thr = su_thr = subs = hq_stream = None
     cst, stream = setup_cast(
         settings["selected_device"],
         video_url=video_url,
@@ -277,6 +350,18 @@ def cast(
     )
     media_is_image = stream.guessed_content_category == "image"
     local_or_remote = "local" if stream.is_local_file else "remote"
+
+    # Processes that keep running register per device; a new cast on the same
+    # device makes the previous one step aside (see instances.py).
+    will_track = not media_is_image and (stream.is_local_file or block or hq)
+    if will_track:
+        # Closing the terminal (SIGHUP) or `kill` (SIGTERM) would otherwise skip
+        # the cleanup below: turn them into a normal exit.
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, lambda signum, frame: sys.exit(128 + signum))
+        signal.signal(instances.SUPERSEDE_SIGNAL, _on_superseded)
+    _RUN["device_id"] = cst.device_id
+    instances.claim(cst.device_id, stay_alive=will_track)
 
     if stream.is_local_file:
         fail_if_no_ip(stream.local_ip)
@@ -301,60 +386,312 @@ def cast(
                 entry = 0
             stream.set_playlist_entry(entry)
 
-    if playlist_playback:
-        click.echo("Casting remote playlist {}...".format(video_url))
-        video_id = stream.video_id or stream.playlist_all_ids[0]
-        cst.play_playlist(stream.playlist_id, video_id=video_id)
-    else:
-        if not subtitles and not no_subs and stream.is_local_file:
-            subtitles = hunt_subtitles(video_url)
-        if subtitles:
-            subs = SubsInfo(subtitles, stream.local_ip, stream.port + 1)
-            if subs.local_subs:
-                fail_if_no_ip(stream.local_ip)
-                su_thr = create_server_thread(
-                    subs.file,
-                    subs.local_ip,
-                    subs.port,
-                    single_req=True,
+    if hq and not stream.is_local_file and not playlist_playback:
+        formats = stream.hq_formats
+        if formats:
+            fail_if_no_ip(stream.local_ip)
+            hq_stream = HQStream(
+                *formats, stream.local_ip, stream.port, duration=stream.duration
+            )
+            click.echo("Remuxing {} with ffmpeg...".format(hq_stream.description))
+            show = sys.stderr.isatty()
+            try:
+                hq_stream.start()
+                done = hq_stream.wait_until_remuxed(
+                    FULL_REMUX_WAIT,
+                    on_progress=lambda p: (
+                        show and click.echo(f"\r  {p:4.0%}", nl=False, err=True)
+                    ),
                 )
-
-        click.echo("Casting {} file {}...".format(local_or_remote, video_url))
-        click.echo(
-            '{} "{}" on "{}"...'.format(
-                "Showing" if media_is_image else "Playing",
-                title or stream.video_title,
-                cst.cc_name,
-            )
-        )
-        if volume is not None:
-            cst.volume(volume / 100.0)
-
-        if cst.info_type == "url":
-            cst.play_media_url(
-                stream.video_url,
-                title=title or stream.video_title,
-                content_type=stream.guessed_content_type,
-                subtitles=subs.url if subs else None,
-                thumb=stream.video_thumbnail,
-                current_time=seek_to,
-                stream_type=getattr(stream, "stream_type", None),
-                media_info=getattr(stream, "media_info", None),
-            )
-        elif cst.info_type == "id":
-            cst.play_media_id(stream.video_id, current_time=seek_to)
+            except BaseException:
+                hq_stream.stop()
+                raise
+            finally:
+                if show:
+                    click.echo("\r" + " " * 8 + "\r", nl=False, err=True)
+            if not done:
+                echo_warning(
+                    "Remuxing is taking long, starting playback early: "
+                    "seeking will be limited to the part remuxed so far"
+                )
         else:
-            raise ValueError("Invalid or undefined info type")
+            # Most sites serve muxed formats only: that's fine, not an error.
+            click.echo("No separate HD tracks, casting the best combined format.")
 
-    if stream.is_local_file or (subs is not None and subs.local_subs):
-        click.echo("Serving local file(s).")
-    if not media_is_image and (stream.is_local_file or block):
-        if not cst.wait_for(["PLAYING"], timeout=WAIT_PLAY_TIMEOUT):
-            raise CliError("Playback of {} file has failed".format(local_or_remote))
-        cst.wait_for(["UNKNOWN", "IDLE"])
-    elif (stream.is_local_file and media_is_image) or subs:
-        while (st_thr and st_thr.is_alive()) or (su_thr and su_thr.is_alive()):
-            time.sleep(1)
+    key = resume_key(stream, video_url)
+    if resume and seek_to is None and not playlist_playback:
+        seek_to = resume_store.get_position(key)
+        if seek_to:
+            click.echo("Resuming at {}.".format(human_time(int(seek_to))))
+
+    tracking = not media_is_image and (stream.is_local_file or block or hq_stream)
+
+    skipper = None
+    if sponsorblock and stream.extractor == "youtube" and stream.video_id:
+        if not tracking:
+            echo_warning("SponsorBlock needs catt to keep running: add -b or -H")
+        else:
+            try:
+                actions = sponsorblock_api.parse_actions(sb_actions)
+            except ValueError as e:
+                raise CliError(str(e))
+            try:
+                segments = sponsorblock_api.fetch_segments(stream.video_id, actions)
+            except requests.RequestException as e:
+                echo_warning("SponsorBlock unavailable ({}), not skipping".format(e))
+                segments = []
+            if segments:
+                click.echo(
+                    "SponsorBlock: {} segment(s): {}.".format(
+                        len(segments),
+                        ", ".join(
+                            "{} at {} ({})".format(
+                                seg.name, human_time(int(seg.start)), seg.action
+                            )
+                            for seg in segments
+                        ),
+                    )
+                )
+                skipper = sponsorblock_api.Skipper(segments)
+    content_id = mpris = None
+    try:
+        if playlist_playback:
+            click.echo("Casting remote playlist {}...".format(video_url))
+            video_id = stream.video_id or stream.playlist_all_ids[0]
+            cst.play_playlist(stream.playlist_id, video_id=video_id)
+        else:
+            if not subtitles and not no_subs and stream.is_local_file:
+                subtitles = hunt_subtitles(video_url)
+            if subtitles:
+                subs = SubsInfo(subtitles, stream.local_ip, stream.port + 1)
+                if subs.local_subs:
+                    fail_if_no_ip(stream.local_ip)
+                    su_thr = create_server_thread(
+                        subs.file,
+                        subs.local_ip,
+                        subs.port,
+                        single_req=True,
+                    )
+
+            click.echo("Casting {} file {}...".format(local_or_remote, video_url))
+            click.echo(
+                '{} "{}" on "{}"...'.format(
+                    "Showing" if media_is_image else "Playing",
+                    title or stream.video_title,
+                    cst.cc_name,
+                )
+            )
+            if volume is not None:
+                cst.volume(volume / 100.0)
+
+            if hq_stream:
+                content_id = hq_stream.url
+                cst.play_media_url(
+                    hq_stream.url,
+                    title=title or stream.video_title,
+                    content_type=HLS_CONTENT_TYPE,
+                    subtitles=subs.url if subs else None,
+                    thumb=stream.video_thumbnail,
+                    current_time=seek_to or 0,
+                    stream_type="BUFFERED",
+                    media_info={**HLS_MEDIA_INFO, **(stream.media_info or {})},
+                )
+            elif cst.info_type == "url":
+                content_id = stream.video_url
+                cst.play_media_url(
+                    content_id,
+                    title=title or stream.video_title,
+                    content_type=stream.guessed_content_type,
+                    subtitles=subs.url if subs else None,
+                    thumb=stream.video_thumbnail,
+                    current_time=seek_to,
+                    stream_type=getattr(stream, "stream_type", None),
+                    media_info=getattr(stream, "media_info", None),
+                )
+            elif cst.info_type == "id":
+                content_id = stream.video_id
+                cst.play_media_id(stream.video_id, current_time=seek_to)
+            else:
+                raise ValueError("Invalid or undefined info type")
+
+        if stream.is_local_file or (subs is not None and subs.local_subs):
+            click.echo("Serving local file(s).")
+        if hq_stream:
+            click.echo("Serving high quality stream. Stop with Ctrl+C or `catt stop`.")
+        if tracking:
+            if not _wait_until_playing(cst, content_id, WAIT_PLAY_TIMEOUT):
+                raise CliError("Playback of {} file has failed".format(local_or_remote))
+            _RUN["playing"] = True
+            # Show up in desktop media widgets / playerctl, and take their commands.
+            mpris = MprisBridge(
+                cst,
+                content_id,
+                title=title or stream.video_title,
+                device_name=cst.cc_name,
+                url=None if stream.is_local_file else video_url,
+                artist=stream.uploader,
+                art_url=stream.video_thumbnail,
+                duration=stream.duration,
+                skipper=skipper,
+            )
+            if not mpris.start():
+                mpris = None
+            _track_position(
+                cst,
+                stream,
+                key,
+                video_url,
+                title,
+                hq_stream is not None,
+                seek_to or 0,
+                content_id,
+                skipper,
+            )
+        elif (stream.is_local_file and media_is_image) or subs:
+            while (st_thr and st_thr.is_alive()) or (su_thr and su_thr.is_alive()):
+                time.sleep(1)
+    except BaseException:
+        # The stream dies with this process (Ctrl+C or a failed load), so don't
+        # leave the TV stuck on the cast screen.
+        # Only if our video is the one on screen: never stop another one that
+        # was cast over it.
+        if hq_stream:
+            try:
+                if _is_ours(cst.media_status, content_id):
+                    cst.kill()
+            except Exception:
+                pass
+        raise
+    finally:
+        if mpris:
+            mpris.stop()
+        if hq_stream:
+            hq_stream.stop()
+
+
+RESUME_SAVE_INTERVAL = 5
+SEGMENT_POLL_INTERVAL = 1
+
+
+def _is_ours(status, content_id):
+    # content_id is None until we load our media: "nothing loaded" isn't ours.
+    return (
+        content_id is not None
+        and status is not None
+        and status.content_id == content_id
+    )
+
+
+def _wait_until_playing(cst, content_id, timeout):
+    """Wait until *our* media is playing. Another video may still be playing on
+    the device when we load ours, so its PLAYING state must not count."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status = cst.media_status
+        if _is_ours(status, content_id) and status.player_state == "PLAYING":
+            return True
+        cst.wait_for(["PLAYING"], timeout=1)
+        time.sleep(0.2)
+    return False
+
+
+def _track_position(
+    cst, stream, key, video_url, title, hq, start_position, content_id, skipper=None
+):
+    """Block until playback of our media stops, saving the position so it can be
+    resumed, and skipping SponsorBlock segments. Returns when it ends, is
+    stopped, or another video replaces it."""
+    title = title or stream.video_title
+    position = start_position
+    duration = stream.duration
+    last_save = 0.0
+
+    def skip_segments():
+        """Seek past a due segment; return how long to wait before checking again."""
+        status = cst.media_status
+        if not (_is_ours(status, content_id) and status.player_state == "PLAYING"):
+            return RESUME_SAVE_INTERVAL
+        now = status.adjusted_current_time or 0
+        result = skipper.update(now)
+        if result:
+            what, seg = result
+            span = "{} -> {}".format(
+                human_time(int(seg.start)), human_time(int(seg.end))
+            )
+            if what == "skip":
+                click.echo("Skipped {} ({}).".format(seg.name, span))
+                cst.seek(seg.end)
+                # Let the new position show up in the status before checking again.
+                return 1.0
+            click.echo("Segment: {} ({}), press next to skip.".format(seg.name, span))
+        wait = skipper.seconds_until_change(now)
+        # Poll at least every second, so seeking back into a segment (from the
+        # widget, phone...) offers it right away.
+        if wait is None:
+            return SEGMENT_POLL_INTERVAL
+        return min(SEGMENT_POLL_INTERVAL, max(0.2, wait))
+
+    def save():
+        nonlocal position, duration
+        status = cst.media_status
+        if _is_ours(status, content_id) and status.player_state in (
+            "PLAYING",
+            "PAUSED",
+            "BUFFERING",
+        ):
+            position = status.adjusted_current_time or position
+            duration = status.duration or duration
+        resume_store.save(key, video_url, title, position, duration, hq=hq)
+
+    try:
+        timeout = RESUME_SAVE_INTERVAL
+        while True:
+            stopped = cst.wait_for(["UNKNOWN", "IDLE"], timeout=timeout)
+            superseded = _RUN["superseded_at"]
+            if superseded and time.monotonic() - superseded > SUPERSEDE_GRACE:
+                # The newer cast never took over (it failed, or the device is
+                # gone): don't linger forever.
+                break
+            status = cst.media_status
+            if status.content_id and not _is_ours(status, content_id):
+                # Another video was cast over ours: keep our position and leave
+                # the device alone.
+                break
+            if stopped:
+                if status.idle_reason == "FINISHED":
+                    resume_store.forget(key)
+                    return
+                break
+            timeout = skip_segments() if skipper else RESUME_SAVE_INTERVAL
+            if time.monotonic() - last_save >= RESUME_SAVE_INTERVAL:
+                save()
+                last_save = time.monotonic()
+    except BaseException:
+        save()
+        raise
+    save()
+
+
+@cli.command(short_help="Resume the last video at the position it was left.")
+@click.option(
+    "--sb-actions",
+    metavar="CAT=ACTION,...",
+    help="What to do with each SponsorBlock category (see `cast --help`).",
+)
+@click.pass_context
+def resume(ctx, sb_actions):
+    entry = resume_store.last()
+    if not entry:
+        raise CliError("Nothing to resume")
+    ctx.invoke(
+        cast,
+        video_url=entry["url"],
+        hq=entry.get("hq", False),
+        block=True,
+        resume=True,
+        sponsorblock=True,
+        sb_actions=sb_actions,
+    )
 
 
 @cli.command(short_help="List and toggle captions (does not work in the YouTube app).")

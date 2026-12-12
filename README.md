@@ -7,6 +7,102 @@ Cast All The Things allows you to send videos from many, many online
 sources (YouTube, Vimeo, and a few hundred others) to your Chromecast.
 It also allows you to cast local files or render websites.
 
+> **About this fork.** This is a personal, Linux-only fork of
+> [skorokithakis/catt](https://github.com/skorokithakis/catt). It adds
+> **ad-free HD casting** of YouTube and other sites, **SponsorBlock** (skips
+> sponsored segments inside videos), resume and an MPRIS bridge (see below).
+> It is not affiliated with upstream and these features are not meant to be
+> merged there as is: they rely on `fcntl`, Unix signals and `/proc`, and have
+> no tests yet.
+> Use upstream catt on Windows or macOS.
+
+Fork features
+-------------
+
+### HD casting (`cast -H`)
+
+YouTube only offers 360p as a single combined file; higher qualities come as
+separate video and audio tracks, which the Chromecast's default receiver cannot
+play together. With `-H/--hq`, catt picks the best H.264 video (up to 1080p; at
+most 30 fps above 720p, which is what older Chromecasts can decode) and AAC
+audio, remuxes them with `ffmpeg -c copy` (no re-encoding) into an HLS stream
+and serves it on your LAN:
+
+    catt cast -H "https://www.youtube.com/watch?v=..."
+
+**No ads:** plain catt sends YouTube links to the YouTube app on the
+Chromecast, which plays YouTube's ads. With `-H` the video plays in the
+Chromecast's default media receiver instead, from a stream catt serves, so
+there are no YouTube ads. For sponsored segments that creators put inside
+their videos, add `--sponsorblock` (see below).
+
+It needs `ffmpeg` and keeps running while it serves the stream (stopping catt
+stops playback). Downloads are fetched in parallel chunks, so a long video is
+ready in seconds to a minute. Sites without separate HD tracks fall back to the
+best combined format.
+
+### Resume (`--resume`, `catt resume`)
+
+While catt keeps running (`-H`, `-b` or local files), it saves the playback
+position every few seconds in `~/.local/state/catt/resume.json`. Casting the
+same video again with `--resume` continues where it stopped, even if catt was
+killed; `catt resume` resumes the last video.
+
+### SponsorBlock (`--sponsorblock`)
+
+Skips segments of YouTube videos using the crowdsourced
+[SponsorBlock](https://sponsor.ajay.app) database, through its privacy
+preserving hash-prefix API. Each category has an action, as in the browser
+extension:
+
+- `auto`: skip it the first time playback enters it. If you seek back into it,
+  it is offered instead.
+- `manual`: offer to skip it, via the MPRIS "next" button (media widget or
+  media keys).
+- `off`: ignore it.
+
+By default sponsors are `auto` and every other category is `manual`:
+
+    catt cast -H --sponsorblock --sb-actions "selfpromo=auto,filler=off" URL
+
+Categories: `sponsor`, `selfpromo`, `interaction`, `intro`, `outro`,
+`preview`, `hook`, `music_offtopic`, `filler`, or `all`.
+
+### MPRIS
+
+With the optional `dbus-fast` package (`pipx inject catt dbus-fast`), catt
+shows what it is casting as an MPRIS player, so desktop media widgets,
+`playerctl` and media keys can play, pause, seek, change the volume and skip
+SponsorBlock segments. It stays in sync with changes made from other devices,
+such as a phone.
+
+### One process per device
+
+Starting a new cast on a Chromecast tells the previous catt process for that
+device to step aside, so old processes don't linger or take the TV back.
+Casts to different devices are independent.
+
+### Installing the fork
+
+    pipx install git+https://github.com/VectorPointer/catt@hq-cast
+    pipx inject catt dbus-fast            # optional, for MPRIS
+    pipx inject --pip-args=--pre catt "yt-dlp[default]"   # if YouTube fails
+
+YouTube often changes in ways that need the latest (even nightly) yt-dlp.
+
+### Example: cast the URL in the clipboard
+
+A desktop shortcut can run something like this (Wayland, `wl-paste`):
+
+```sh
+#!/bin/sh
+url=$(wl-paste --no-newline)
+case "$url" in
+    http*://*) exec catt -d "Living room TV" cast -H -b --resume --sponsorblock "$url" ;;
+    *)         exec catt -d "Living room TV" resume ;;
+esac
+```
+
 Installation
 ------------
 

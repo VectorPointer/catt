@@ -560,6 +560,14 @@ class PlaybackBaseMixin:
     def play_playlist(self, playlist_id: str, video_id: str) -> None:
         raise NotImplementedError
 
+    @property
+    def device_id(self) -> str:
+        return str(self._cast.uuid)
+
+    @property
+    def media_status(self):
+        return self._cast.media_controller.status
+
     def wait_for(
         self, states: list, invert: bool = False, timeout: Optional[int] = None
     ) -> bool:

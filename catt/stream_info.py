@@ -6,6 +6,7 @@ import yt_dlp
 from .error import ExtractionError
 from .error import FormatError
 from .error import PlaylistError
+from .hq_stream import select_formats
 from .util import get_local_ip
 from .util import guess_mime
 
@@ -27,8 +28,18 @@ BANDCAMP_NO_AIFF_ALAC = "[format_id != aiff-lossless][format_id != alac]"
 AUDIO_FORMAT = (
     BEST_ONLY_AUDIO + MIXCLOUD_NO_DASH_HLS + BANDCAMP_NO_AIFF_ALAC + BEST_FALLBACK
 )
-ULTRA_FORMAT = BEST_MAX_4K + BANDCAMP_NO_AIFF_ALAC
-STANDARD_FORMAT = BEST_MAX_2K + MAX_50FPS + TWITCH_NO_60FPS + BANDCAMP_NO_AIFF_ALAC
+
+
+def prefer_cast_containers(fmt):
+    # Sites like archive.org offer the same video as mp4, ogv and avi; plain "best"
+    # may pick a container the Chromecast cannot play, so try mp4/webm first.
+    return "{0}[ext=mp4]/{0}[ext=webm]/{0}".format(fmt)
+
+
+ULTRA_FORMAT = prefer_cast_containers(BEST_MAX_4K + BANDCAMP_NO_AIFF_ALAC)
+STANDARD_FORMAT = prefer_cast_containers(
+    BEST_MAX_2K + MAX_50FPS + TWITCH_NO_60FPS + BANDCAMP_NO_AIFF_ALAC
+)
 
 DEFAULT_YTDL_OPTS = {"quiet": True, "no_warnings": True}
 
@@ -49,6 +60,7 @@ class StreamInfo:
         self.local_ip = get_local_ip(cast_info.host) if cast_info else None
         self.port = random.randrange(45000, 47000) if cast_info else None
         self.media_info = None
+        self._is_ultra = False
 
         if "://" in video_url:
             self._ydl = yt_dlp.YoutubeDL(
@@ -111,6 +123,7 @@ class StreamInfo:
                 self._best_format = AUDIO_FORMAT
             elif model and model in ULTRA_MODELS:
                 self._best_format = ULTRA_FORMAT
+                self._is_ultra = True
             else:
                 self._best_format = STANDARD_FORMAT
 
@@ -189,6 +202,27 @@ class StreamInfo:
             if self.is_remote_file or self.is_playlist_with_active_entry
             else None
         )
+
+    @property
+    def uploader(self):
+        if self.is_remote_file or self.is_playlist_with_active_entry:
+            return self._info.get("uploader") or self._info.get("channel")
+        return None
+
+    @property
+    def duration(self):
+        if self.is_remote_file or self.is_playlist_with_active_entry:
+            return self._info.get("duration")
+        return None
+
+    @property
+    def hq_formats(self):
+        """(video, audio) format pair for high quality remuxed casting, or None."""
+        if not (self.is_remote_file or self.is_playlist_with_active_entry):
+            return None
+        if self._info.get("direct") or self.stream_type == "LIVE":
+            return None
+        return select_formats(self._info, max_hd_fps=60 if self._is_ultra else 30)
 
     @property
     def guessed_content_type(self):

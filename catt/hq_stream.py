@@ -1,0 +1,414 @@
+"""High quality casting of sites that only serve separate video/audio tracks.
+
+YouTube (and others) only offer low resolution formats with both video and
+audio muxed together; everything above 360p is split into a video-only and an
+audio-only stream, which the Chromecast default receiver cannot combine.
+
+This module remuxes (no re-encoding) the best H.264 video track and the best
+AAC audio track into a local HLS stream with ffmpeg, and serves it to the
+Chromecast over HTTP with the CORS headers its receiver requires:
+
+    googlevideo --(chunked ranges)--> RangeProxy --> ffmpeg -c copy --> HLS dir --> Chromecast
+
+The range proxy fetches the upstream file in fixed-size chunks, because
+YouTube throttles single long-running requests to roughly real time speed,
+while chunked requests are served at full line speed. This makes the remux
+finish within seconds, so seeking works almost immediately.
+"""
+
+import ctypes
+import functools
+import glob
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler
+from http.server import SimpleHTTPRequestHandler
+from http.server import ThreadingHTTPServer
+from urllib.parse import parse_qs
+from urllib.parse import urlparse
+
+import requests
+
+from .error import CattUserError
+from .error import FormatError
+
+CHUNK_SIZE = 10 * 1024 * 1024
+# Parallel chunk downloads per track: ~3x faster than a single connection.
+PARALLEL_CHUNKS = 4
+SEGMENT_SECONDS = 6
+READY_SEGMENTS = 2
+READY_TIMEOUT = 60
+# How long to wait for the full remux before starting playback early.
+# A complete playlist gives the Chromecast the real duration and free seeking;
+# with a partial one it treats the stream as live and can only seek within
+# what has been remuxed when playback started.
+FULL_REMUX_WAIT = 90
+HLS_CONTENT_TYPE = "application/x-mpegurl"
+# Tells the Chromecast receiver that the HLS segments are MPEG-TS
+# with muxed audio and video.
+HLS_MEDIA_INFO = {"hlsSegmentFormat": "ts", "hlsVideoSegmentFormat": "mpeg2_ts"}
+
+
+def _is_https(fmt):
+    return fmt.get("protocol") == "https" and fmt.get("url")
+
+
+def select_formats(info, max_height=1080, max_fps=60, max_hd_fps=30):
+    """Pick the best H.264 video-only and AAC audio-only formats.
+
+    max_hd_fps caps the frame rate above 720p: regular Chromecasts decode
+    1080p30 and 720p60, but fail to load 1080p60 (the Ultra handles it).
+
+    Returns (video_format, audio_format), or None if the site does not
+    offer a suitable pair (in which case regular casting should be used).
+    """
+    formats = info.get("formats") or []
+    videos = [
+        f
+        for f in formats
+        if _is_https(f)
+        and (f.get("vcodec") or "").startswith("avc1")
+        and f.get("acodec") in (None, "none")
+        and (f.get("height") or 0) <= max_height
+        and (f.get("fps") or 0) <= max_fps
+        and ((f.get("height") or 0) <= 720 or (f.get("fps") or 0) <= max_hd_fps)
+    ]
+    audios = [
+        f
+        for f in formats
+        if _is_https(f)
+        and (f.get("acodec") or "").startswith("mp4a")
+        and f.get("vcodec") in (None, "none")
+    ]
+    if not videos or not audios:
+        return None
+
+    video = max(
+        videos,
+        key=lambda f: (f.get("height") or 0, f.get("fps") or 0, f.get("tbr") or 0),
+    )
+    audio = max(
+        audios,
+        key=lambda f: (
+            # Prefer the original language track on dubbed videos.
+            f.get("language_preference") or -1,
+            # Dynamic range compressed tracks sound flatter.
+            "drc" not in str(f.get("format_id")),
+            f.get("abr") or f.get("tbr") or 0,
+        ),
+    )
+    return video, audio
+
+
+def _die_with_parent():
+    """Make ffmpeg exit if catt is killed outright (Linux only)."""
+    try:
+        PR_SET_PDEATHSIG = 1
+        ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, 9)  # SIGKILL
+    except Exception:
+        pass
+
+
+def _remove_stale_dirs():
+    """Remove remux dirs left behind by catt processes that were killed."""
+    for path in glob.glob(os.path.join(tempfile.gettempdir(), "catt-hq-*")):
+        try:
+            with open(os.path.join(path, "catt.pid")) as f:
+                os.kill(int(f.read()), 0)
+        except ProcessLookupError:
+            shutil.rmtree(path, ignore_errors=True)
+        except (OSError, ValueError):
+            pass
+
+
+def _content_length(fmt, session):
+    size = fmt.get("filesize")
+    if size:
+        return int(size)
+    clen = parse_qs(urlparse(fmt["url"]).query).get("clen")
+    if clen:
+        return int(clen[0])
+    resp = session.head(
+        fmt["url"], headers=fmt.get("http_headers"), allow_redirects=True, timeout=30
+    )
+    resp.raise_for_status()
+    return int(resp.headers["Content-Length"])
+
+
+def _uses_range_param(url):
+    # YouTube's media servers take the byte range as a query parameter, which
+    # they serve faster than a Range header. Anything else gets a standard
+    # Range header: other servers would ignore the parameter and send the
+    # whole file for every chunk.
+    host = urlparse(url).hostname or ""
+    return host == "googlevideo.com" or host.endswith(".googlevideo.com")
+
+
+def _ranged_request(url, headers, start, end):
+    """URL and headers to fetch bytes start..end (inclusive) of url."""
+    if _uses_range_param(url):
+        sep = "&" if "?" in url else "?"
+        return f"{url}{sep}range={start}-{end}", headers
+    return url, {**(headers or {}), "Range": f"bytes={start}-{end}"}
+
+
+class _RangeProxyHandler(BaseHTTPRequestHandler):
+    """Serves the upstream tracks to ffmpeg, fetching them in chunks."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        track = self.server.tracks.get(self.path.strip("/"))
+        if track is None:
+            self.send_error(404)
+            return
+        url, headers, size = track
+        start, end = 0, size - 1
+        range_header = self.headers.get("Range")
+        if range_header and range_header.startswith("bytes="):
+            first, _, last = range_header[6:].partition("-")
+            start = int(first or 0)
+            end = min(int(last), size - 1) if last else size - 1
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Type", "application/octet-stream")
+        self.end_headers()
+
+        def fetch(chunk):
+            chunk_url, chunk_headers = _ranged_request(url, headers, *chunk)
+            resp = self.server.session.get(chunk_url, headers=chunk_headers, timeout=60)
+            resp.raise_for_status()
+            data = resp.content
+            if len(data) != chunk[1] - chunk[0] + 1:
+                # The server ignored the range: stitching would corrupt the file.
+                raise requests.RequestException(
+                    "upstream server does not support byte ranges "
+                    f"(asked for {chunk[1] - chunk[0] + 1} bytes, got {len(data)})"
+                )
+            return data
+
+        chunks = [
+            (pos, min(pos + CHUNK_SIZE - 1, end))
+            for pos in range(start, end + 1, CHUNK_SIZE)
+        ]
+        pool = ThreadPoolExecutor(PARALLEL_CHUNKS)
+        try:
+            # Keep a bounded window of chunks downloading ahead of the one being
+            # written, and write them out in order.
+            pending = [pool.submit(fetch, c) for c in chunks[:PARALLEL_CHUNKS]]
+            for nxt in chunks[PARALLEL_CHUNKS:] + [None] * PARALLEL_CHUNKS:
+                if not pending:
+                    break
+                data = pending.pop(0).result()
+                if nxt:
+                    pending.append(pool.submit(fetch, nxt))
+                self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            # ffmpeg closed the connection (e.g. it seeked elsewhere).
+            pass
+        except requests.RequestException as e:
+            self.server.upstream_error = str(e)
+            self.close_connection = True
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+
+class _HLSFileHandler(SimpleHTTPRequestHandler):
+    """Serves the generated HLS files to the Chromecast, with CORS."""
+
+    extensions_map = {
+        **SimpleHTTPRequestHandler.extensions_map,
+        ".m3u8": HLS_CONTENT_TYPE,
+        ".ts": "video/mp2t",
+    }
+
+    def log_message(self, *args):
+        pass
+
+    def end_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.end_headers()
+
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class HQStream:
+    """Remuxes a video/audio format pair into HLS and serves it on the LAN."""
+
+    def __init__(self, video_format, audio_format, local_ip, port, duration=None):
+        if not shutil.which("ffmpeg"):
+            raise CattUserError("High quality casting requires ffmpeg to be installed")
+        self.video_format = video_format
+        self.audio_format = audio_format
+        self.local_ip = local_ip
+        self.port = port
+        self.duration = duration
+        self._dir = None
+        self._servers = []
+        self._ffmpeg = None
+        self._proxy = None
+
+    @property
+    def url(self):
+        return f"http://{self.local_ip}:{self.port}/index.m3u8"
+
+    @property
+    def description(self):
+        v, a = self.video_format, self.audio_format
+        return "{}x{} H.264 + {} kbps AAC".format(
+            v.get("width"), v.get("height"), int(a.get("abr") or a.get("tbr") or 0)
+        )
+
+    @property
+    def finished_remuxing(self):
+        return self._ffmpeg is not None and self._ffmpeg.poll() is not None
+
+    def _serve(self, server):
+        self._servers.append(server)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server.server_address[1]
+
+    def start(self):
+        # YouTube hands out media URLs that only become valid a few seconds
+        # after extraction (requests before then are answered with 403).
+        available_at = max(
+            f.get("available_at") or 0 for f in (self.video_format, self.audio_format)
+        )
+        time.sleep(max(0, available_at - time.time()))
+
+        _remove_stale_dirs()
+        self._dir = tempfile.mkdtemp(prefix="catt-hq-")
+        with open(os.path.join(self._dir, "catt.pid"), "w") as f:
+            f.write(str(os.getpid()))
+        session = requests.Session()
+
+        proxy = ThreadingHTTPServer(("127.0.0.1", 0), _RangeProxyHandler)
+        proxy.daemon_threads = True
+        proxy.session = session
+        proxy.upstream_error = None
+        proxy.tracks = {
+            name: (fmt["url"], fmt.get("http_headers"), _content_length(fmt, session))
+            for name, fmt in (
+                ("video", self.video_format),
+                ("audio", self.audio_format),
+            )
+        }
+        self._proxy = proxy
+        proxy_port = self._serve(proxy)
+
+        files = ThreadingHTTPServer(
+            (self.local_ip, self.port),
+            functools.partial(_HLSFileHandler, directory=self._dir),
+        )
+        files.daemon_threads = True
+        self._serve(files)
+
+        playlist = os.path.join(self._dir, "index.m3u8")
+        # The playlist is an EVENT playlist while ffmpeg is still remuxing;
+        # ffmpeg appends #EXT-X-ENDLIST when done, turning it into a full VOD.
+        cmd = [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-i", f"http://127.0.0.1:{proxy_port}/video",
+            "-i", f"http://127.0.0.1:{proxy_port}/audio",
+            "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+            # Repeat SPS/PPS on every keyframe: YouTube streams also use non-IDR
+            # keyframes, and segments starting on one would otherwise lack them,
+            # so the Chromecast stalls forever when seeking (or skipping) there.
+            "-bsf:v", "h264_mp4toannexb,dump_extra=freq=keyframe",
+            "-f", "hls",
+            "-hls_time", str(SEGMENT_SECONDS),
+            "-hls_playlist_type", "event",
+            "-hls_segment_filename", os.path.join(self._dir, "s%05d.ts"),
+            playlist,
+        ]  # fmt: skip
+        self._ffmpeg = subprocess.Popen(
+            cmd, stderr=subprocess.PIPE, preexec_fn=_die_with_parent
+        )
+
+        deadline = time.monotonic() + READY_TIMEOUT
+        while time.monotonic() < deadline:
+            if self._ffmpeg.poll() not in (None, 0):
+                err = self._ffmpeg.stderr.read().decode(errors="replace").strip()
+                if self._proxy.upstream_error:
+                    err = "upstream request failed: " + self._proxy.upstream_error
+                self.stop()
+                raise FormatError("ffmpeg failed to remux the stream: " + err)
+            if (
+                self._segment_count(playlist) >= READY_SEGMENTS
+                or self.finished_remuxing
+            ):
+                return
+            time.sleep(0.25)
+        self.stop()
+        raise FormatError("Timed out waiting for the high quality stream to start")
+
+    @property
+    def progress(self):
+        """Fraction of the video remuxed so far (0-1), if the duration is known."""
+        if not self.duration:
+            return None
+        done = self._segment_count(os.path.join(self._dir, "index.m3u8"))
+        return min(1.0, done * SEGMENT_SECONDS / self.duration)
+
+    def wait_until_remuxed(self, timeout, on_progress=None):
+        """Wait for ffmpeg to finish, so the playlist is a complete VOD.
+
+        Returns True if it finished within the timeout.
+        """
+        deadline = time.monotonic() + timeout
+        while self._ffmpeg.poll() is None:
+            if time.monotonic() >= deadline:
+                return False
+            if on_progress and self.progress is not None:
+                on_progress(self.progress)
+            time.sleep(0.5)
+        if self._ffmpeg.returncode != 0:
+            err = self._ffmpeg.stderr.read().decode(errors="replace").strip()
+            if self._proxy.upstream_error:
+                err = "upstream request failed: " + self._proxy.upstream_error
+            raise FormatError("ffmpeg failed to remux the stream: " + err)
+        return True
+
+    @staticmethod
+    def _segment_count(playlist):
+        try:
+            with open(playlist) as f:
+                return f.read().count("#EXTINF")
+        except FileNotFoundError:
+            return 0
+
+    def stop(self):
+        if self._ffmpeg and self._ffmpeg.poll() is None:
+            self._ffmpeg.terminate()
+            try:
+                self._ffmpeg.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._ffmpeg.kill()
+        for server in self._servers:
+            server.shutdown()
+            server.server_close()
+        self._servers = []
+        if self._dir:
+            shutil.rmtree(self._dir, ignore_errors=True)
+            self._dir = None
