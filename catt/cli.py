@@ -3,6 +3,7 @@ import configparser
 import random
 import signal
 import sys
+import threading
 import time
 
 try:
@@ -36,6 +37,7 @@ from .mpris import MprisBridge
 from . import instances
 from . import resume as resume_store
 from . import sponsorblock as sponsorblock_api
+from . import watched
 from .resume import resume_key
 from .subs_info import SubsInfo
 from .util import echo_json
@@ -290,6 +292,14 @@ def cli(ctx, device):
     "manual for the rest (selfpromo, interaction, intro, outro, preview, hook, "
     "music_offtopic, filler); 'all=ACTION' sets every category.",
 )
+@click.option(
+    "--mark-watched",
+    metavar="BROWSER[+KEYRING][:PROFILE]",
+    help="Once playback starts, mark the YouTube video as watched in your "
+    "history, using the cookies of BROWSER (where you are signed in to YouTube), "
+    "e.g. brave, firefox or brave+gnomekeyring. Needs the secretstorage package "
+    "for Chromium-based browsers on GNOME keyring.",
+)
 @click.pass_obj
 def cast(settings, **kwargs):
     try:
@@ -310,6 +320,24 @@ _RUN = {"device_id": None, "playing": False, "superseded_at": None}
 # Once superseded while playing, keep serving our video until the new one
 # replaces it on the device, but no longer than this.
 SUPERSEDE_GRACE = 120
+
+
+def _mark_watched(stream, browser, background):
+    """Mark the video as watched in the user's YouTube history."""
+    if stream.extractor != "youtube" or not stream.video_id:
+        return
+
+    def run():
+        try:
+            watched.mark_watched(stream.video_id, browser)
+            click.echo("Marked as watched in your YouTube history.")
+        except Exception as e:
+            echo_warning("Could not mark as watched on YouTube: {}".format(e))
+
+    if background:
+        threading.Thread(target=run, daemon=True).start()
+    else:
+        run()
 
 
 def _on_superseded(signum, frame):
@@ -336,7 +364,13 @@ def _cast(
     resume: bool = False,
     sponsorblock: bool = False,
     sb_actions: str = None,
+    mark_watched: str = None,
 ):
+    if mark_watched:
+        try:
+            mark_watched = watched.parse_browser(mark_watched)
+        except ValueError as e:
+            raise CliError(str(e))
     controller = "default" if force_default or ytdl_option or hq else None
     playlist_playback = False
     st_thr = su_thr = subs = hq_stream = None
@@ -419,6 +453,10 @@ def _cast(
             click.echo("No separate HD tracks, casting the best combined format.")
 
     key = resume_key(stream, video_url)
+    # A link to a moment (YouTube's &t=610s) wins over the saved position.
+    if seek_to is None and not playlist_playback and stream.start_time:
+        seek_to = stream.start_time
+        click.echo("Starting at {} (from the link).".format(human_time(int(seek_to))))
     if resume and seek_to is None and not playlist_playback:
         seek_to = resume_store.get_position(key)
         if seek_to:
@@ -522,6 +560,8 @@ def _cast(
             if not _wait_until_playing(cst, content_id, WAIT_PLAY_TIMEOUT):
                 raise CliError("Playback of {} file has failed".format(local_or_remote))
             _RUN["playing"] = True
+            if mark_watched:
+                _mark_watched(stream, mark_watched, background=True)
             # Show up in desktop media widgets / playerctl, and take their commands.
             mpris = MprisBridge(
                 cst,
@@ -547,7 +587,10 @@ def _cast(
                 content_id,
                 skipper,
             )
-        elif (stream.is_local_file and media_is_image) or subs:
+        elif mark_watched:
+            # Without -b catt exits right away: mark it before leaving.
+            _mark_watched(stream, mark_watched, background=False)
+        if not tracking and ((stream.is_local_file and media_is_image) or subs):
             while (st_thr and st_thr.is_alive()) or (su_thr and su_thr.is_alive()):
                 time.sleep(1)
     except BaseException:
@@ -678,8 +721,13 @@ def _track_position(
     metavar="CAT=ACTION,...",
     help="What to do with each SponsorBlock category (see `cast --help`).",
 )
+@click.option(
+    "--mark-watched",
+    metavar="BROWSER[+KEYRING][:PROFILE]",
+    help="Mark the video as watched in your YouTube history (see `cast --help`).",
+)
 @click.pass_context
-def resume(ctx, sb_actions):
+def resume(ctx, sb_actions, mark_watched):
     entry = resume_store.last()
     if not entry:
         raise CliError("Nothing to resume")
@@ -691,6 +739,7 @@ def resume(ctx, sb_actions):
         resume=True,
         sponsorblock=True,
         sb_actions=sb_actions,
+        mark_watched=mark_watched,
     )
 
 

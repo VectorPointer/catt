@@ -48,6 +48,28 @@ position every few seconds in `~/.local/state/catt/resume.json`. Casting the
 same video again with `--resume` continues where it stopped, even if catt was
 killed; `catt resume` resumes the last video.
 
+A link to a moment, such as YouTube's `&t=610s`, starts playback there, even
+over a saved position (`-t/--seek-to` still wins over both).
+
+### Mark as watched on YouTube (`--mark-watched`)
+
+catt fetches videos without signing in, so they don't show up in your YouTube
+history. With `--mark-watched BROWSER`, once playback has started catt marks
+the video as watched, using the cookies of a browser where you are signed in
+to YouTube (only for that request: the video is still fetched anonymously):
+
+    catt cast -H -b --mark-watched firefox URL
+    catt cast -H -b --mark-watched chrome URL
+
+Supported browsers: brave, chrome, chromium, edge, firefox, opera, vivaldi
+and whale. The syntax is yt-dlp's `--cookies-from-browser`,
+`BROWSER[+KEYRING][:PROFILE][::CONTAINER]`, for example `chrome:Profile 1` or
+`firefox::Personal` (a Firefox container). Chromium-based browsers encrypt
+their cookies with a key kept in GNOME keyring or KWallet: if yt-dlp can't
+tell which one your desktop uses (Hyprland, Sway, i3...), catt tries both, so
+naming it (`brave+gnomekeyring`) is rarely needed. Only YouTube is supported,
+and it records the video as watched, not how far you got.
+
 ### SponsorBlock (`--sponsorblock`)
 
 Skips segments of YouTube videos using the crowdsourced
@@ -70,8 +92,7 @@ Categories: `sponsor`, `selfpromo`, `interaction`, `intro`, `outro`,
 
 ### MPRIS
 
-With the optional `dbus-fast` package (`pipx inject catt dbus-fast`), catt
-shows what it is casting as an MPRIS player, so desktop media widgets,
+catt shows what it is casting as an MPRIS player, so desktop media widgets,
 `playerctl` and media keys can play, pause, seek, change the volume and skip
 SponsorBlock segments. It stays in sync with changes made from other devices,
 such as a phone.
@@ -85,10 +106,14 @@ Casts to different devices are independent.
 ### Installing the fork
 
     pipx install git+https://github.com/VectorPointer/catt@hq-cast
-    pipx inject catt dbus-fast            # optional, for MPRIS
-    pipx inject --pip-args=--pre catt "yt-dlp[default]"   # if YouTube fails
 
-YouTube often changes in ways that need the latest (even nightly) yt-dlp.
+You also need `ffmpeg` (for `-H`) and, for YouTube, a JavaScript runtime that
+yt-dlp uses to solve YouTube's challenges: `deno` (recommended), `node` or
+`bun`. YouTube often changes in ways that need the latest yt-dlp; if it stops
+working, upgrade it, or try the nightly:
+
+    pipx upgrade catt
+    pipx runpip catt install -U --pre "yt-dlp[default]"
 
 ### Example: cast the URL in the clipboard
 

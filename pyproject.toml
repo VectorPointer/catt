@@ -33,11 +33,11 @@ click = ">=7.1.2"
 ifaddr = ">=0.1.7"
 pychromecast = ">=14.0.1, <15"
 requests = ">=2.23.0"
-yt-dlp = ">=2023.3.4"
-dbus-fast = { version = ">=2.0", optional = true }
-
-[tool.poetry.extras]
-mpris = ["dbus-fast"]
+yt-dlp = { version = ">=2025.11.12", extras = ["default"] }
+# This fork is Linux only: MPRIS needs D-Bus, and --mark-watched needs
+# secretstorage to read Chromium cookies encrypted with GNOME keyring.
+dbus-fast = { version = ">=2.0", markers = "sys_platform == 'linux'" }
+secretstorage = { version = ">=3.3", markers = "sys_platform == 'linux'" }
 
 [tool.poetry.group.dev.dependencies]
 coverage = "*"
