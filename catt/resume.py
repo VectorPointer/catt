@@ -73,15 +73,15 @@ def get_position(key):
     return max(0, position - REWIND_SECONDS)
 
 
-def save(key, url, title, position, duration=None, hq=False):
+def save(key, url, title, position, duration=None, hq=False, tracks=None):
     if duration and position >= duration - END_MARGIN:
         forget(key)
         return
     with _locked():
-        _save(key, url, title, position, duration, hq)
+        _save(key, url, title, position, duration, hq, tracks)
 
 
-def _save(key, url, title, position, duration, hq):
+def _save(key, url, title, position, duration, hq, tracks=None):
     data = _load()
     data[key] = {
         "url": url,
@@ -91,6 +91,8 @@ def _save(key, url, title, position, duration, hq):
         "hq": hq,
         "updated": time.time(),
     }
+    if tracks and any(tracks.values()):
+        data[key]["tracks"] = tracks
     if len(data) > MAX_ENTRIES:
         for old in sorted(data, key=lambda k: data[k].get("updated", 0))[:-MAX_ENTRIES]:
             del data[old]

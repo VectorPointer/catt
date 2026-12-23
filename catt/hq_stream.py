@@ -48,6 +48,8 @@ READY_TIMEOUT = 60
 # with a partial one it treats the stream as live and can only seek within
 # what has been remuxed when playback started.
 FULL_REMUX_WAIT = 90
+# Seconds of progress to measure before estimating whether it will make it.
+ESTIMATE_AFTER = 8
 HLS_CONTENT_TYPE = "application/x-mpegurl"
 # Tells the Chromecast receiver that the HLS segments are MPEG-TS
 # with muxed audio and video.
@@ -230,6 +232,7 @@ class _HLSFileHandler(SimpleHTTPRequestHandler):
         **SimpleHTTPRequestHandler.extensions_map,
         ".m3u8": HLS_CONTENT_TYPE,
         ".ts": "video/mp2t",
+        ".vtt": "text/vtt",
     }
 
     def log_message(self, *args):
@@ -266,6 +269,7 @@ class HQStream:
         self._dir = None
         self._servers = []
         self._ffmpeg = None
+        self._stderr = None
         self._proxy = None
 
     @property
@@ -289,7 +293,7 @@ class HQStream:
         thread.start()
         return server.server_address[1]
 
-    def start(self):
+    def _wait_until_available(self):
         # YouTube hands out media URLs that only become valid a few seconds
         # after extraction (requests before then are answered with 403).
         available_at = max(
@@ -297,12 +301,9 @@ class HQStream:
         )
         time.sleep(max(0, available_at - time.time()))
 
-        _remove_stale_dirs()
-        self._dir = tempfile.mkdtemp(prefix="catt-hq-")
-        with open(os.path.join(self._dir, "catt.pid"), "w") as f:
-            f.write(str(os.getpid()))
+    def _ffmpeg_args(self):
+        """ffmpeg input, mapping and codec arguments (before the HLS output)."""
         session = requests.Session()
-
         proxy = ThreadingHTTPServer(("127.0.0.1", 0), _RangeProxyHandler)
         proxy.daemon_threads = True
         proxy.session = session
@@ -316,6 +317,30 @@ class HQStream:
         }
         self._proxy = proxy
         proxy_port = self._serve(proxy)
+        return [
+            "-i", f"http://127.0.0.1:{proxy_port}/video",
+            "-i", f"http://127.0.0.1:{proxy_port}/audio",
+            "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+            # Repeat SPS/PPS on every keyframe: YouTube streams also use non-IDR
+            # keyframes, and segments starting on one would otherwise lack them,
+            # so the Chromecast stalls forever when seeking (or skipping) there.
+            "-bsf:v", "h264_mp4toannexb,dump_extra=freq=keyframe",
+        ]  # fmt: skip
+
+    def _ffmpeg_error(self):
+        self._stderr.seek(0)
+        err = self._stderr.read().decode(errors="replace").strip()
+        if self._proxy and self._proxy.upstream_error:
+            err = "upstream request failed: " + self._proxy.upstream_error
+        return err[-2000:]
+
+    def start(self):
+        self._wait_until_available()
+
+        _remove_stale_dirs()
+        self._dir = tempfile.mkdtemp(prefix="catt-hq-")
+        with open(os.path.join(self._dir, "catt.pid"), "w") as f:
+            f.write(str(os.getpid()))
 
         files = ThreadingHTTPServer(
             (self.local_ip, self.port),
@@ -329,29 +354,24 @@ class HQStream:
         # ffmpeg appends #EXT-X-ENDLIST when done, turning it into a full VOD.
         cmd = [
             "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-i", f"http://127.0.0.1:{proxy_port}/video",
-            "-i", f"http://127.0.0.1:{proxy_port}/audio",
-            "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
-            # Repeat SPS/PPS on every keyframe: YouTube streams also use non-IDR
-            # keyframes, and segments starting on one would otherwise lack them,
-            # so the Chromecast stalls forever when seeking (or skipping) there.
-            "-bsf:v", "h264_mp4toannexb,dump_extra=freq=keyframe",
+            *self._ffmpeg_args(),
             "-f", "hls",
             "-hls_time", str(SEGMENT_SECONDS),
             "-hls_playlist_type", "event",
             "-hls_segment_filename", os.path.join(self._dir, "s%05d.ts"),
             playlist,
         ]  # fmt: skip
+        # A file rather than a pipe: a long conversion could fill the pipe with
+        # warnings and block ffmpeg.
+        self._stderr = tempfile.TemporaryFile()
         self._ffmpeg = subprocess.Popen(
-            cmd, stderr=subprocess.PIPE, preexec_fn=_die_with_parent
+            cmd, stderr=self._stderr, preexec_fn=_die_with_parent
         )
 
         deadline = time.monotonic() + READY_TIMEOUT
         while time.monotonic() < deadline:
             if self._ffmpeg.poll() not in (None, 0):
-                err = self._ffmpeg.stderr.read().decode(errors="replace").strip()
-                if self._proxy.upstream_error:
-                    err = "upstream request failed: " + self._proxy.upstream_error
+                err = self._ffmpeg_error()
                 self.stop()
                 raise FormatError("ffmpeg failed to remux the stream: " + err)
             if (
@@ -374,20 +394,29 @@ class HQStream:
     def wait_until_remuxed(self, timeout, on_progress=None):
         """Wait for ffmpeg to finish, so the playlist is a complete VOD.
 
-        Returns True if it finished within the timeout.
+        Returns True if it finished within the timeout, and False as soon as
+        the progress so far shows it won't (e.g. a long video being converted),
+        so playback doesn't wait for nothing.
         """
-        deadline = time.monotonic() + timeout
+        started = time.monotonic()
+        deadline = started + timeout
         while self._ffmpeg.poll() is None:
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
                 return False
-            if on_progress and self.progress is not None:
-                on_progress(self.progress)
+            progress = self.progress
+            if progress is not None:
+                if on_progress:
+                    on_progress(progress)
+                elapsed = now - started
+                if elapsed >= ESTIMATE_AFTER and progress > 0:
+                    if elapsed * (1 - progress) / progress > deadline - now:
+                        return False
             time.sleep(0.5)
         if self._ffmpeg.returncode != 0:
-            err = self._ffmpeg.stderr.read().decode(errors="replace").strip()
-            if self._proxy.upstream_error:
-                err = "upstream request failed: " + self._proxy.upstream_error
-            raise FormatError("ffmpeg failed to remux the stream: " + err)
+            raise FormatError(
+                "ffmpeg failed to remux the stream: " + self._ffmpeg_error()
+            )
         return True
 
     @staticmethod
@@ -412,3 +441,6 @@ class HQStream:
         if self._dir:
             shutil.rmtree(self._dir, ignore_errors=True)
             self._dir = None
+        if self._stderr:
+            self._stderr.close()
+            self._stderr = None

@@ -32,6 +32,9 @@ from .hq_stream import FULL_REMUX_WAIT
 from .hq_stream import HLS_CONTENT_TYPE
 from .hq_stream import HLS_MEDIA_INFO
 from .hq_stream import HQStream
+from .local_stream import LocalStream
+from . import local_stream
+from .error import FormatError
 from .http_server import serve_file
 from .mpris import MprisBridge
 from . import instances
@@ -300,6 +303,20 @@ def cli(ctx, device):
     "e.g. brave, firefox or brave+gnomekeyring. Needs the secretstorage package "
     "for Chromium-based browsers on GNOME keyring.",
 )
+@click.option(
+    "--audio-track",
+    metavar="LANG|N[,...]",
+    help="Local videos: audio track to play, by language (es, ja, spa...), "
+    "number or part of its name; comma separated in order of preference, "
+    "e.g. 'ja,es'. List them with `catt tracks FILE`.",
+)
+@click.option(
+    "--subs-track",
+    metavar="LANG|N|off[,...]",
+    help="Local videos: subtitle track to show, like --audio-track; 'off' for "
+    "none. Default: the file's forced or default track, or a subtitle file "
+    "next to the video.",
+)
 @click.pass_obj
 def cast(settings, **kwargs):
     try:
@@ -346,6 +363,31 @@ def _on_superseded(signum, frame):
     _RUN["superseded_at"] = time.monotonic()
 
 
+def _prepare_hls(hq_stream, verb):
+    """Start ffmpeg and wait (a bounded time) for the whole stream to be ready."""
+    click.echo("{} {} with ffmpeg...".format(verb, hq_stream.description))
+    show = sys.stderr.isatty()
+    try:
+        hq_stream.start()
+        done = hq_stream.wait_until_remuxed(
+            FULL_REMUX_WAIT,
+            on_progress=lambda p: (
+                show and click.echo(f"\r  {p:4.0%}", nl=False, err=True)
+            ),
+        )
+    except BaseException:
+        hq_stream.stop()
+        raise
+    finally:
+        if show:
+            click.echo("\r" + " " * 8 + "\r", nl=False, err=True)
+    if not done:
+        echo_warning(
+            "{} is taking long, starting playback early: seeking will be "
+            "limited to the part ready so far".format(verb)
+        )
+
+
 def _cast(
     settings,
     video_url: str,
@@ -365,6 +407,8 @@ def _cast(
     sponsorblock: bool = False,
     sb_actions: str = None,
     mark_watched: str = None,
+    audio_track: str = None,
+    subs_track: str = None,
 ):
     if mark_watched:
         try:
@@ -399,13 +443,40 @@ def _cast(
 
     if stream.is_local_file:
         fail_if_no_ip(stream.local_ip)
-        st_thr = create_server_thread(
-            video_url,
-            stream.local_ip,
-            stream.port,
-            stream.guessed_content_type,
-            single_req=media_is_image,
-        )
+        plan = None
+        if not media_is_image:
+            if not subtitles and not no_subs:
+                subtitles = hunt_subtitles(video_url)
+            plan = local_stream.make_plan(
+                video_url,
+                local_stream.probe(video_url),
+                audio_track,
+                subs_track,
+                external_subs=bool(subtitles),
+            )
+        if plan is not None:
+            for warning in plan.warnings:
+                echo_warning(warning)
+            if plan.subs_off or plan.sub is not None:
+                # No subtitles, or the file's own: not a subtitle file next to it.
+                subtitles = None
+                no_subs = True
+        if plan is not None and plan.needs_processing:
+            hq_stream = LocalStream(plan, stream.local_ip, stream.port)
+            shown = len(plan.warnings)
+            _prepare_hls(hq_stream, "Converting" if plan.converts else "Remuxing")
+            for warning in plan.warnings[shown:]:
+                echo_warning(warning)
+        else:
+            if (audio_track or subs_track) and plan is None:
+                echo_warning("Could not read the file's tracks (is ffprobe installed?)")
+            st_thr = create_server_thread(
+                video_url,
+                stream.local_ip,
+                stream.port,
+                stream.guessed_content_type,
+                single_req=media_is_image,
+            )
     elif stream.is_playlist and not (no_playlist and stream.video_id):
         if stream.playlist_length == 0:
             cst.kill(idle_only=True)
@@ -427,27 +498,7 @@ def _cast(
             hq_stream = HQStream(
                 *formats, stream.local_ip, stream.port, duration=stream.duration
             )
-            click.echo("Remuxing {} with ffmpeg...".format(hq_stream.description))
-            show = sys.stderr.isatty()
-            try:
-                hq_stream.start()
-                done = hq_stream.wait_until_remuxed(
-                    FULL_REMUX_WAIT,
-                    on_progress=lambda p: (
-                        show and click.echo(f"\r  {p:4.0%}", nl=False, err=True)
-                    ),
-                )
-            except BaseException:
-                hq_stream.stop()
-                raise
-            finally:
-                if show:
-                    click.echo("\r" + " " * 8 + "\r", nl=False, err=True)
-            if not done:
-                echo_warning(
-                    "Remuxing is taking long, starting playback early: "
-                    "seeking will be limited to the part remuxed so far"
-                )
+            _prepare_hls(hq_stream, "Remuxing")
         else:
             # Most sites serve muxed formats only: that's fine, not an error.
             click.echo("No separate HD tracks, casting the best combined format.")
@@ -528,7 +579,9 @@ def _cast(
                     hq_stream.url,
                     title=title or stream.video_title,
                     content_type=HLS_CONTENT_TYPE,
-                    subtitles=subs.url if subs else None,
+                    subtitles=subs.url
+                    if subs
+                    else getattr(hq_stream, "subs_url", None),
                     thumb=stream.video_thumbnail,
                     current_time=seek_to or 0,
                     stream_type="BUFFERED",
@@ -571,7 +624,7 @@ def _cast(
                 url=None if stream.is_local_file else video_url,
                 artist=stream.uploader,
                 art_url=stream.video_thumbnail,
-                duration=stream.duration,
+                duration=stream.duration or (hq_stream and hq_stream.duration),
                 skipper=skipper,
             )
             if not mpris.start():
@@ -586,6 +639,7 @@ def _cast(
                 seek_to or 0,
                 content_id,
                 skipper,
+                tracks={"audio_track": audio_track, "subs_track": subs_track},
             )
         elif mark_watched:
             # Without -b catt exits right away: mark it before leaving.
@@ -639,7 +693,16 @@ def _wait_until_playing(cst, content_id, timeout):
 
 
 def _track_position(
-    cst, stream, key, video_url, title, hq, start_position, content_id, skipper=None
+    cst,
+    stream,
+    key,
+    video_url,
+    title,
+    hq,
+    start_position,
+    content_id,
+    skipper=None,
+    tracks=None,
 ):
     """Block until playback of our media stops, saving the position so it can be
     resumed, and skipping SponsorBlock segments. Returns when it ends, is
@@ -684,7 +747,9 @@ def _track_position(
         ):
             position = status.adjusted_current_time or position
             duration = status.duration or duration
-        resume_store.save(key, video_url, title, position, duration, hq=hq)
+        resume_store.save(
+            key, video_url, title, position, duration, hq=hq, tracks=tracks
+        )
 
     try:
         timeout = RESUME_SAVE_INTERVAL
@@ -726,11 +791,24 @@ def _track_position(
     metavar="BROWSER[+KEYRING][:PROFILE]",
     help="Mark the video as watched in your YouTube history (see `cast --help`).",
 )
+@click.option(
+    "--audio-track",
+    metavar="LANG|N[,...]",
+    help="Local videos: audio track (see `cast --help`). "
+    "Default: the one chosen last time.",
+)
+@click.option(
+    "--subs-track",
+    metavar="LANG|N|off[,...]",
+    help="Local videos: subtitle track (see `cast --help`). "
+    "Default: the one chosen last time.",
+)
 @click.pass_context
-def resume(ctx, sb_actions, mark_watched):
+def resume(ctx, sb_actions, mark_watched, audio_track, subs_track):
     entry = resume_store.last()
     if not entry:
         raise CliError("Nothing to resume")
+    tracks = entry.get("tracks") or {}
     ctx.invoke(
         cast,
         video_url=entry["url"],
@@ -740,7 +818,18 @@ def resume(ctx, sb_actions, mark_watched):
         sponsorblock=True,
         sb_actions=sb_actions,
         mark_watched=mark_watched,
+        audio_track=audio_track or tracks.get("audio_track"),
+        subs_track=subs_track or tracks.get("subs_track"),
     )
+
+
+@cli.command(short_help="List the audio and subtitle tracks of a local video.")
+@click.argument("video_file", type=click.Path(exists=True, dir_okay=False))
+def tracks(video_file):
+    try:
+        click.echo(local_stream.tracks_summary(video_file))
+    except FormatError as e:
+        raise CliError(str(e))
 
 
 @cli.command(short_help="List and toggle captions (does not work in the YouTube app).")

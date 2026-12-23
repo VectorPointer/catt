@@ -10,7 +10,8 @@ It also allows you to cast local files or render websites.
 > **About this fork.** This is a personal, Linux-only fork of
 > [skorokithakis/catt](https://github.com/skorokithakis/catt). It adds
 > **ad-free HD casting** of YouTube and other sites, **SponsorBlock** (skips
-> sponsored segments inside videos), resume and an MPRIS bridge (see below).
+> sponsored segments inside videos), **local MKV/HEVC files** with audio and
+> subtitle track selection, resume and an MPRIS bridge (see below).
 > It is not affiliated with upstream and these features are not meant to be
 > merged there as is: they rely on `fcntl`, Unix signals and `/proc`, and have
 > no tests yet.
@@ -40,6 +41,37 @@ It needs `ffmpeg` and keeps running while it serves the stream (stopping catt
 stops playback). Downloads are fetched in parallel chunks, so a long video is
 ready in seconds to a minute. Sites without separate HD tracks fall back to the
 best combined format.
+
+### Local videos: MKV, HEVC, AC3/DTS, picking tracks
+
+The Chromecast only plays MP4/WebM with H.264 (up to 1080p30 or 720p60) or
+VP8/VP9, and AAC/MP3/Opus/Vorbis audio. Local files it can play are served as
+they are, like upstream catt. For the rest (MKVs, HEVC or 10-bit video, 4K,
+AC3/DTS/5.1 audio, embedded subtitles, a second audio track...) catt turns the
+file into an HLS stream with ffmpeg on the fly:
+
+- video is copied if the Chromecast can decode it, otherwise encoded to H.264
+  on the GPU with VAAPI (falls back to x264). On a Ryzen laptop that is about
+  6x real time for 1080p HEVC; a plain H.264 MKV is just remuxed in seconds;
+- audio is copied if AAC stereo, otherwise converted to it;
+- text subtitles (SRT, ASS...) are extracted and shown as subtitles; image
+  ones (PGS, VobSub) are burned into the picture.
+
+Choose tracks by language (ISO code or name), number or part of the track
+name, in order of preference; `catt tracks FILE` lists them:
+
+    catt tracks movie.mkv
+    catt cast --audio-track ja,es --subs-track es movie.mkv
+    catt cast --audio-track latino --subs-track off movie.mkv
+
+By default catt plays the file's default audio track and its forced or default
+subtitles (a subtitle file next to the video wins). `catt resume` keeps the
+tracks you chose. The VAAPI device can be set with `CATT_VAAPI_DEVICE`
+(default `/dev/dri/renderD128`).
+
+Converting a long video takes a while: playback starts as soon as the first
+seconds are ready, and until the conversion catches up you can only seek
+within the part converted so far.
 
 ### Resume (`--resume`, `catt resume`)
 
