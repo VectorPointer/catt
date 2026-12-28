@@ -84,6 +84,10 @@ class Entry:
         self.playlist_id = playlist_id
         self.url = url or "https://www.youtube.com/watch?v={}".format(video_id)
 
+    def to_dict(self):
+        fields = ("video_id", "title", "duration", "playlist_id", "channel")
+        return {name: getattr(self, name) for name in fields}
+
     @property
     def queue_url(self):
         """Link to this video within its playlist."""

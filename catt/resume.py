@@ -12,10 +12,14 @@ from contextlib import contextmanager
 from pathlib import Path
 
 MAX_ENTRIES = 100
+MAX_QUEUES = 5
 # Restart a little before the saved position, to regain context.
 REWIND_SECONDS = 5
 # Don't bother resuming in the first seconds of a video.
 MIN_POSITION = 15
+# Something played for less than this was probably cast by mistake: `catt resume`
+# goes on with what was playing before.
+MIN_PLAYED = 20
 # Treat a video as finished (and forget it) this close to its end.
 END_MARGIN = 30
 
@@ -77,15 +81,18 @@ def get_position(key):
     return max(0, position - REWIND_SECONDS)
 
 
-def save(key, url, title, position, duration=None, hq=False, tracks=None):
+def save(key, url, title, position, duration=None, hq=False, tracks=None,
+         queue=None, played=None):  # fmt: skip
+    """`queue`: the id of the queue it belongs to (see save_queue), and `played`:
+    for how long that has been playing."""
     if duration and position >= duration - END_MARGIN:
         forget(key)
         return
     with _locked():
-        _save(key, url, title, position, duration, hq, tracks)
+        _save(key, url, title, position, duration, hq, tracks, queue, played)
 
 
-def _save(key, url, title, position, duration, hq, tracks=None):
+def _save(key, url, title, position, duration, hq, tracks, queue, played):
     data = _load()
     data[key] = {
         "url": url,
@@ -97,6 +104,10 @@ def _save(key, url, title, position, duration, hq, tracks=None):
     }
     if tracks and any(tracks.values()):
         data[key]["tracks"] = tracks
+    if queue:
+        data[key]["queue"] = queue
+    if played is not None:
+        data[key]["played"] = round(played)
     if len(data) > MAX_ENTRIES:
         for old in sorted(data, key=lambda k: data[k].get("updated", 0))[:-MAX_ENTRIES]:
             del data[old]
@@ -112,7 +123,33 @@ def forget(key):
 
 def last():
     """Most recently played unfinished entry, or None."""
-    data = _load()
-    if not data:
+    entries = sorted(_load().values(), key=lambda e: e.get("updated", 0), reverse=True)
+    for entry in entries:
+        if entry.get("played", entry.get("position", 0)) >= MIN_PLAYED:
+            return entry
+    return entries[0] if entries else None
+
+
+def _queues_dir():
+    return state_dir() / "queues"
+
+
+def save_queue(queue_id, entries):
+    """Remember the videos of a queue, in the order they are played."""
+    folder = _queues_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / (queue_id + ".json")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(entries))
+    tmp.replace(path)
+    saved = sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime)
+    for old in saved[:-MAX_QUEUES]:
+        old.unlink(missing_ok=True)
+
+
+def load_queue(queue_id):
+    """The videos of a saved queue, or None."""
+    try:
+        return json.loads((_queues_dir() / (queue_id + ".json")).read_text())
+    except (OSError, ValueError, TypeError):
         return None
-    return max(data.values(), key=lambda e: e.get("updated", 0))

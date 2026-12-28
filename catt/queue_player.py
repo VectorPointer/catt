@@ -247,6 +247,10 @@ class QueuePlayer:
         self._sb_actions = sb_actions
         self._seek_to = seek_to
         self._resume = resume
+        # To resume it later with the same order.
+        self._queue_id = "{:.3f}".format(time.time())
+        self._saved_length = 0
+        self._played = 0
         self._show_lyrics = show_lyrics
         self._mode = captions.get_mode() if show_lyrics else None
         self._captions = captions.Captions(cst)
@@ -556,11 +560,13 @@ class QueuePlayer:
         entry, stream = self.queue.current, prepared.stream
         duration = stream.duration
         last_save = seeked_at = float("-inf")
+        last_check = time.monotonic()
 
         def save():
             resume_store.save(
-                key, entry.queue_url, stream.video_title, position, duration, hq=True
-            )
+                key, entry.queue_url, stream.video_title, position, duration, hq=True,
+                queue=self._queue_id, played=self._played,
+            )  # fmt: skip
 
         gone = 0
         outcome = None
@@ -613,6 +619,7 @@ class QueuePlayer:
                     resume_store.forget(key)
                     return command
                 if state == "PLAYING":
+                    self._played += now - last_check
                     if duration and position > duration + OVERDUE:
                         resume_store.forget(key)
                         return "finished"
@@ -624,7 +631,9 @@ class QueuePlayer:
                         if seg:
                             self.cst.seek(seg.end)
                             position, seeked_at = seg.end, now
+                last_check = now
                 if now - last_save >= SAVE_INTERVAL:
+                    self._save_queue()
                     save()
                     last_save = now
                 if not since:
@@ -643,6 +652,18 @@ class QueuePlayer:
             if self._swap and outcome != "swap":
                 self._swap.stop()
                 self._swap = None
+
+    def _save_queue(self):
+        # The order is fixed: it only grows, with recommendations.
+        entries = list(self.queue.entries)
+        if len(entries) != self._saved_length:
+            self._saved_length = len(entries)
+            try:
+                resume_store.save_queue(
+                    self._queue_id, [entry.to_dict() for entry in entries]
+                )
+            except OSError as e:
+                echo_warning("Could not save the queue: {}".format(e))
 
     def _check_mode(self, prepared):
         """Apply a change of the lyrics mode while a video plays."""

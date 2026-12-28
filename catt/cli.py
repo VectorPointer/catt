@@ -36,6 +36,7 @@ from .local_stream import LocalStream
 from . import local_stream
 from .error import FormatError
 from .http_server import serve_file
+from .lyrics import is_song
 from .mpris import MprisBridge
 from .playqueue import Entry
 from .playqueue import fetch_entries
@@ -367,9 +368,11 @@ def _mark_watched(stream, browser, background):
     if stream.extractor != "youtube" or not stream.video_id:
         return
 
+    music = is_song(stream.info)
+
     def run():
         try:
-            watched.mark_watched(stream.video_id, browser)
+            watched.mark_watched(stream.video_id, browser, music=music)
             click.echo("Marked as watched in your YouTube history.")
         except Exception as e:
             echo_warning("Could not mark as watched on YouTube: {}".format(e))
@@ -434,6 +437,7 @@ def _cast(
     subs_track: str = None,
     autoplay: bool = False,
     lyrics: bool = False,
+    queue: list = None,
 ):
     if mark_watched:
         try:
@@ -446,7 +450,10 @@ def _cast(
         if link:
             link.playlist_id = None
             autoplay = False
-    if link and (link.playlist_id or autoplay or lyrics):
+    if queue:
+        # Resuming one: it is the same whatever its playlist has become.
+        link = PlaylistLink.parse(video_url, single=True)
+    if link and (link.playlist_id or autoplay or lyrics or queue):
         _cast_queue(
             settings,
             link,
@@ -460,6 +467,7 @@ def _cast(
             sb_actions=sb_actions,
             mark_watched=mark_watched,
             lyrics=lyrics,
+            saved=queue,
         )
         return
     controller = "default" if force_default or ytdl_option or hq else None
@@ -745,6 +753,7 @@ def _cast_queue(
     sb_actions,
     mark_watched,
     lyrics,
+    saved=None,
 ):
     """Cast the videos of a YouTube playlist one after another (see playqueue.py)."""
     try:
@@ -761,8 +770,8 @@ def _cast_queue(
             echo_warning("Could not get recommendations: {}".format(e))
             return []
 
-    entries = []
-    if link.playlist_id:
+    entries = [Entry(**e) for e in saved or ()]
+    if not entries and link.playlist_id:
         mix = link.playlist_id.startswith("RD")
         try:
             name, entries = fetch_entries(
@@ -977,6 +986,7 @@ def resume(ctx, sb_actions, mark_watched, audio_track, subs_track, autoplay, lyr
         subs_track=subs_track or tracks.get("subs_track"),
         autoplay=autoplay,
         lyrics=lyrics,
+        queue=resume_store.load_queue(entry.get("queue")),
     )
 
 

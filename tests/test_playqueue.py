@@ -1,3 +1,5 @@
+import os
+import tempfile
 import threading
 import time
 import unittest
@@ -5,6 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from catt import queue_player
+from catt import resume
 from catt.playqueue import Entry
 from catt.playqueue import PlaylistLink
 from catt.playqueue import PlayQueue
@@ -83,6 +86,33 @@ class TestQueue(unittest.TestCase):
         self.assertEqual(queue.upcoming.video_id, C)
         queue.drop(queue.current)
         self.assertEqual(queue.current.video_id, A)
+
+
+class TestResume(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        patch = mock.patch.dict(os.environ, {"XDG_STATE_HOME": folder.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_ignores_what_was_cast_by_mistake(self):
+        self.assertIsNone(resume.last())
+        resume.save("a", "url-a", "A", 3, 200, queue="1", played=600)
+        resume.save("b", "url-b", "B", 5, 200, queue="2", played=5)
+        self.assertEqual(resume.last()["url"], "url-a")
+        resume.save("b", "url-b", "B", 5, 200, queue="2", played=50)
+        self.assertEqual(resume.last()["queue"], "2")
+
+    def test_queue_keeps_its_order(self):
+        queue = PlayQueue(entries(C, A, B))
+        resume.save_queue("1", [e.to_dict() for e in queue.entries])
+        again = [Entry(**e) for e in resume.load_queue("1")]
+        link = PlaylistLink.parse(WATCH + A + "&list=PL1", single=True)
+        queue = PlayQueue.from_playlist(again, link)
+        self.assertEqual((queue.current.video_id, queue.upcoming.video_id), (A, B))
+        for missing in ("2", None):
+            self.assertIsNone(resume.load_queue(missing))
 
 
 class FakeCast:

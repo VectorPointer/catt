@@ -116,11 +116,30 @@ def open_session(browser, **options):
     return ydl, logger, signed_in
 
 
-def mark_watched(video_id, browser):
+def _report_as_music(ydl):
+    """Make yt-dlp mark videos as the YouTube Music website does."""
+    extractor = ydl.get_info_extractor("Youtube")
+    download = extractor._download_webpage
+
+    def download_as_music(url, *args, **kwargs):
+        if "/api/stats/" in str(url):
+            url += "&c=WEB_REMIX"
+        return download(url, *args, **kwargs)
+
+    extractor._download_webpage = download_as_music
+
+
+def mark_watched(video_id, browser, music=False):
     """Mark a YouTube video as watched for the account signed in to `browser`
-    (a parse_browser() tuple). Raises RuntimeError saying why it failed."""
-    ydl, logger, signed_in = open_session(browser, mark_watched=True)
+    (a parse_browser() tuple); with `music`, as listened to in YouTube Music, which
+    has its own history. Raises RuntimeError saying why it failed."""
+    options = {"mark_watched": True}
+    if music:
+        options["extractor_args"] = {"youtube": {"player_client": ["web_music"]}}
+    ydl, logger, signed_in = open_session(browser, **options)
     with ydl:
+        if music:
+            _report_as_music(ydl)
         if not signed_in:
             reason = "not signed in to YouTube in {}".format(browser[0])
             if _cannot_decrypt(logger):
@@ -131,7 +150,9 @@ def mark_watched(video_id, browser):
             raise RuntimeError(reason)
         try:
             ydl.extract_info(
-                "https://www.youtube.com/watch?v={}".format(video_id),
+                "https://{}.youtube.com/watch?v={}".format(
+                    "music" if music else "www", video_id
+                ),
                 download=False,
                 process=False,
             )

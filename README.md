@@ -53,7 +53,8 @@ catt keeps the queue itself, so the videos have no ads and the same quality as
 single ones. The next one is prepared while the current one plays; videos that
 can't be played are skipped. "Next" and "previous" work from media widgets,
 `playerctl` and media keys (see MPRIS below). `catt resume` goes on with the
-playlist at the video where it was stopped.
+same queue (also if it was in random order) at the video where it was stopped.
+Something cast for less than 20 seconds doesn't count: it was likely a mistake.
 
 - `--autoplay`: at the end, go on with the videos YouTube recommends after the
   last one (its "mix"), until you stop it. Also works from a single YouTube
@@ -153,6 +154,8 @@ their cookies with a key kept in GNOME keyring or KWallet: if yt-dlp can't
 tell which one your desktop uses (Hyprland, Sway, i3...), catt tries both, so
 naming it (`brave+gnomekeyring`) is rarely needed. Only YouTube is supported,
 and it records the video as watched, not how far you got.
+
+Songs are marked as played in YouTube Music, which has its own history.
 
 ### SponsorBlock (`--sponsorblock`)
 
