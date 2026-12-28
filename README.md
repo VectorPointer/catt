@@ -65,7 +65,15 @@ Something cast for less than 20 seconds doesn't count: it was likely a mistake.
 - For music videos, `--sponsorblock --sb-actions music_offtopic=auto` skips the
   parts without music (intros, dialogues...).
 
-The Chromecast takes a few seconds to start each video.
+There is no gap between the videos: catt casts them as a single stream, which grows
+as they play. `--crossfade SECONDS` also mixes the end of each song with the start of
+the next one, sound and picture, leaving out the silence around them. This means:
+
+- To the device it is a live stream: other apps (Google Home, `catt status`...) don't
+  know the title or the length of what plays after the first video. Desktop media
+  widgets do, through MPRIS.
+- Choosing another video, or turning on subtitles for one that is not the first,
+  loads it separately, which takes a few seconds. So do videos over 20 minutes.
 
 ### Lyrics (`--lyrics`, `catt lyrics`)
 

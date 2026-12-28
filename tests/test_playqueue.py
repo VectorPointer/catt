@@ -173,6 +173,7 @@ class FakePrepared:
     stopped = []
     made = 0
     hq = None
+    is_song = has_lyrics_track = False
 
     def __init__(self, get_entry, *args):
         self.get_entry, self.entry, self.error = get_entry, None, None
@@ -180,6 +181,8 @@ class FakePrepared:
         self.tracks, self.media_info = [], {}
         self.mode, self.base = args[-2:]
         FakePrepared.made += 1
+        # Not the list of all those stopped.
+        self.stopped = False
         self.full_screen = self.mode == "karaoke"
         self.segments = []
         self.ready = threading.Event()
@@ -300,7 +303,9 @@ class TestPlayer(unittest.TestCase):
             def start(self):
                 super().start()
                 if self.entry:
-                    self.hq = mock.Mock(description="HD", url=self.entry.video_id)
+                    self.hq = mock.Mock(
+                        description="HD", url=self.entry.video_id, succeeded=False
+                    )
 
         with mock.patch.object(queue_player, "Prepared", WithStream):
             self.play(PlayQueue(entries(A, B)))

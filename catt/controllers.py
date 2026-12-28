@@ -536,7 +536,8 @@ class MediaControllerMixin:
         self.seek(pos + seconds)
 
     def skip(self):
-        if self._is_seekable:
+        # Live streams may say -1.
+        if self._is_seekable and self._cast.media_controller.status.duration > 0:
             self._cast.media_controller.skip()
         else:
             raise CastError("Stream is not skippable")

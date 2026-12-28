@@ -32,6 +32,7 @@ from .hq_stream import FULL_REMUX_WAIT
 from .hq_stream import HLS_CONTENT_TYPE
 from .hq_stream import HLS_MEDIA_INFO
 from .hq_stream import HQStream
+from .joined import MAX_CROSSFADE
 from .local_stream import LocalStream
 from . import local_stream
 from .error import FormatError
@@ -341,6 +342,14 @@ def cli(ctx, device):
     help="With -H: show the lyrics of the songs cast from YouTube, instead of the "
     "cover if they have no video. Choose how with `catt lyrics`, also while casting.",
 )
+@click.option(
+    "--crossfade",
+    type=click.FloatRange(0, MAX_CROSSFADE),
+    default=0,
+    metavar="SECONDS",
+    help="With -H: mix the end of each song of a queue with the start of the next "
+    "one. Without it they go one right after the other.",
+)
 @click.pass_obj
 def cast(settings, **kwargs):
     try:
@@ -437,6 +446,7 @@ def _cast(
     subs_track: str = None,
     autoplay: bool = False,
     lyrics: bool = False,
+    crossfade: float = 0,
     queue: list = None,
 ):
     if mark_watched:
@@ -467,6 +477,7 @@ def _cast(
             sb_actions=sb_actions,
             mark_watched=mark_watched,
             lyrics=lyrics,
+            crossfade=crossfade,
             saved=queue,
         )
         return
@@ -752,6 +763,7 @@ def _cast_queue(
     sb_actions,
     mark_watched,
     lyrics,
+    crossfade=0,
     saved=None,
 ):
     """Cast the videos of a YouTube playlist one after another (see playqueue.py)."""
@@ -817,6 +829,7 @@ def _cast_queue(
         seek_to=seek_to,
         resume=resume,
         show_lyrics=lyrics,
+        crossfade=crossfade,
     ).run()
 
 
@@ -966,8 +979,17 @@ def _track_position(
 @click.option(
     "--lyrics", is_flag=True, help="Show the lyrics of songs (see `cast --help`)."
 )
+@click.option(
+    "--crossfade",
+    type=click.FloatRange(0, MAX_CROSSFADE),
+    default=0,
+    metavar="SECONDS",
+    help="Mix the songs of a queue (see `cast --help`).",
+)
 @click.pass_context
-def resume(ctx, sb_actions, mark_watched, audio_track, subs_track, autoplay, lyrics):
+def resume(
+    ctx, sb_actions, mark_watched, audio_track, subs_track, autoplay, lyrics, crossfade
+):
     entry = resume_store.last()
     if not entry:
         raise CliError("Nothing to resume")
@@ -985,6 +1007,7 @@ def resume(ctx, sb_actions, mark_watched, audio_track, subs_track, autoplay, lyr
         subs_track=subs_track or tracks.get("subs_track"),
         autoplay=autoplay,
         lyrics=lyrics,
+        crossfade=crossfade,
         queue=resume_store.load_queue(entry.get("queue")),
     )
 

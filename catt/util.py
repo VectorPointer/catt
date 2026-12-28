@@ -37,7 +37,8 @@ def echo_status(status):
 
     if status.get("current_time"):
         current = human_time(status["current_time"])
-        if status.get("duration"):
+        # Live streams may say -1.
+        if (status.get("duration") or 0) > 0:
             duration = human_time(status["duration"])
             remaining = human_time(status["remaining"])
             click.echo(

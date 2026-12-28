@@ -18,6 +18,7 @@ from .hq_stream import FULL_REMUX_WAIT
 from .hq_stream import HLS_CONTENT_TYPE
 from .hq_stream import HLS_MEDIA_INFO
 from .hq_stream import HQStream
+from .joined import JoinedCast
 from .mpris import MprisBridge
 from .playqueue import RESTART_AFTER
 from .resume import resume_key
@@ -38,6 +39,10 @@ MAX_FAILURES = 4
 # streams are kept in /tmp, usually in RAM.
 LONG_VIDEO = 20 * 60
 PRELOAD_LONG_BEFORE = 90
+# Add the next video to the stream this long before the current one ends (mixing them
+# takes a few seconds), or end the stream if it is not ready by then.
+JOIN_BEFORE = 45
+JOIN_LIMIT = 12
 # Skipping a segment that ends this close to the end of the video ends it.
 END_MARGIN = 3
 # Without news from the device this long after the end, take it as ended.
@@ -97,6 +102,7 @@ class Prepared(threading.Thread):
                 cast_info=self._cast_info,
                 ytdl_options=self._ytdl_options,
             )
+            self.is_song = lyrics.is_song(self.stream.info or {})
         if not self.stream.local_ip:
             raise CattUserError("Local IP-address could not be determined")
         self.port = self.stream.port
@@ -123,7 +129,6 @@ class Prepared(threading.Thread):
 
     def _find_lyrics(self):
         info = self.stream.info
-        self.is_song = lyrics.is_song(info)
         if not self.is_song:
             return
         cuts = [
@@ -185,9 +190,13 @@ class Prepared(threading.Thread):
 
     @property
     def lyrics_kind(self):
-        if not self.is_song:
+        if not self.is_song or not self._mode:
             return None
         return self.lyrics.kind if self.lyrics else "none"
+
+    @property
+    def has_lyrics_track(self):
+        return any(t["trackId"] == captions.LYRICS_TRACK for t in self.tracks)
 
     @property
     def media_info(self):
@@ -200,6 +209,10 @@ class Prepared(threading.Thread):
             "tracks": self.tracks,
             "textTrackStyle": captions.TEXT_STYLE,
         }
+
+    @property
+    def stopped(self):
+        return self._cancelled
 
     @property
     def complete(self):
@@ -235,8 +248,9 @@ class QueuePlayer:
 
     def __init__(self, cst, cast_info, queue, superseded, supersede_grace,
                  on_playing=None, ytdl_options=None, sb_actions=None, seek_to=None,
-                 resume=False, show_lyrics=False):  # fmt: skip
-        self.cst = cst
+                 resume=False, show_lyrics=False, crossfade=0):  # fmt: skip
+        # The videos are joined, so that there is no gap between them.
+        self.cst = cst = JoinedCast(cst, crossfade)
         self.queue = queue
         self._cast_info = cast_info
         self._superseded = superseded
@@ -256,6 +270,8 @@ class QueuePlayer:
         # The current video being prepared again, for another lyrics mode.
         self._swap = None
         self._swap_position = None
+        # The mode changed too late for the next video.
+        self._outdated = None
         self._listener = _LoadListener()
         cst.add_media_listener(self._listener)
         self._mpris = None
@@ -334,6 +350,7 @@ class QueuePlayer:
             self._captions.clear()
             for prepared in {*self._streams, current} - {None}:
                 prepared.stop()
+            self.cst.close()
 
     @property
     def _streams(self):
@@ -452,12 +469,13 @@ class QueuePlayer:
                 'Playing "{}" on "{}"...'.format(stream.video_title, self.cst.cc_name)
             )
         self._listener.failed.clear()
-        self.cst.play_media_url(
-            content_id,
+        self.cst.load(
+            prepared,
+            position,
+            join=self._can_join(prepared),
             title=stream.video_title,
             content_type=HLS_CONTENT_TYPE if hq else stream.guessed_content_type,
             thumb=stream.video_thumbnail,
-            current_time=position,
             stream_type="BUFFERED" if hq else stream.stream_type,
             media_info=prepared.media_info,
         )
@@ -473,11 +491,12 @@ class QueuePlayer:
         if self._on_playing and swapped_at is None:
             self._on_playing(stream)
         self._captions.show(
-            content_id, prepared.tracks, prepared.lyrics_kind, prepared.full_screen
+            content_id,
+            prepared.tracks if self.cst.shows_tracks_of(prepared) else (),
+            prepared.lyrics_kind,
+            prepared.full_screen,
         )
-        under = self._mode == "under" and any(
-            t["trackId"] == captions.LYRICS_TRACK for t in prepared.tracks
-        )
+        under = self._mode == "under" and prepared.has_lyrics_track
         self._captions.settle(captions.LYRICS_TRACK if under else None)
         self._skipper = (
             sponsorblock.Skipper(prepared.segments) if prepared.segments else None
@@ -639,6 +658,7 @@ class QueuePlayer:
                     last_save = now
                 if not since:
                     self._preload_next(prepared, (duration or 0) - position)
+                    self._join_next()
                 if self._show_lyrics:
                     self._check_mode(prepared)
                     # Loading it while paused would resume playback.
@@ -650,9 +670,8 @@ class QueuePlayer:
             save()
             raise
         finally:
-            if self._swap and outcome != "swap":
-                self._swap.stop()
-                self._swap = None
+            if outcome != "swap":
+                self._drop_swap()
 
     def _save_queue(self):
         # The order is fixed: it only grows, with recommendations.
@@ -669,8 +688,9 @@ class QueuePlayer:
     def _check_mode(self, prepared):
         """Apply a change of the lyrics mode while a video plays."""
         mode = captions.get_mode()
-        if mode == self._mode:
+        if mode == self._mode and self._outdated is not prepared:
             return
+        self._outdated = None
         self._mode = mode
         # The videos next to this one are prepared again if it affects them.
         for name in ("_preload", "_behind"):
@@ -678,17 +698,55 @@ class QueuePlayer:
             if near and not (
                 near.ready.is_set() and near.wants_full_screen(mode) == near.full_screen
             ):
+                if self.cst.has(near):
+                    # The device already has it: change it once it plays.
+                    self._outdated = near
+                    continue
                 near.stop()
                 setattr(self, name, None)
-        if self._swap:
-            self._swap.stop()
-            self._swap = None
+        self._drop_swap()
         if prepared.wants_full_screen(mode) != prepared.full_screen:
             # The other one goes on playing until this is ready.
             entry = self.queue.current
             self._swap = self._prepare(lambda: entry, prepared)
         elif not prepared.full_screen:
-            self._captions.show_lyrics(mode == "under")
+            if (
+                mode == "under"
+                and prepared.has_lyrics_track
+                and not self.cst.shows_tracks_of(prepared)
+            ):
+                # The device only takes subtitles when it loads something.
+                self._swap = prepared
+            else:
+                self._captions.show_lyrics(mode == "under")
+
+    def _drop_swap(self):
+        swap, self._swap = self._swap, None
+        if swap and swap is not self._playing:
+            swap.stop()
+
+    def _can_join(self, prepared):
+        """Whether another video can go after this one in the same stream."""
+        return (
+            bool(prepared.hq)
+            and prepared.complete
+            and prepared.hq.succeeded
+            and (prepared.stream.duration or 0) <= LONG_VIDEO
+            # Subtitles can't be added later.
+            and not (self._mode == "under" and prepared.has_lyrics_track)
+        )
+
+    def _join_next(self):
+        remaining = self.cst.remaining
+        if remaining is None or remaining > JOIN_BEFORE:
+            return
+        near = self._preload
+        if near and near.ready.is_set() and not near.error and near.complete:
+            if near.entry is self.queue.upcoming and self._can_join(near):
+                self.cst.join(near)
+                return
+        if remaining < JOIN_LIMIT or not self.queue.has_next:
+            self.cst.finish()
 
     def _swap_ready(self):
         swap = self._swap

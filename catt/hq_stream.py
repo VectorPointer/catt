@@ -315,6 +315,13 @@ class HQStream:
         return f"http://{self.local_ip}:{self.port}/index.m3u8"
 
     @property
+    def folder(self):
+        """Where its files are, while it is running."""
+        if not self._dir:
+            raise FormatError("the stream is stopped")
+        return self._dir
+
+    @property
     def description(self):
         v, a = self.video_format, self.audio_format
         return "{}x{} H.264 + {} kbps AAC".format(
@@ -330,6 +337,10 @@ class HQStream:
     @property
     def finished_remuxing(self):
         return self._ffmpeg is not None and self._ffmpeg.poll() is not None
+
+    @property
+    def succeeded(self):
+        return self._ffmpeg is not None and self._ffmpeg.poll() == 0
 
     def _serve(self, server):
         self._servers.append(server)
