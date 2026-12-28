@@ -26,6 +26,7 @@ import yt_dlp
 from . import captions
 from . import resume
 from . import tls
+from . import tunnel
 from .error import CattUserError
 from .playqueue import _Quiet
 from .playqueue import Entry
@@ -104,6 +105,10 @@ def get_address():
     return address
 
 
+def tunnel_path():
+    return resume.state_dir() / "remote-tunnel"
+
+
 def is_served(address):
     try:
         socket.create_connection((address, PORT), 2).close()
@@ -112,8 +117,10 @@ def is_served(address):
     return True
 
 
-def link(address, key=None):
-    return "https://{}:{}/#{}".format(address, PORT, key or get_key())
+def link(address, key=None, tunnelled=None):
+    """In the local network, or through a tunnel."""
+    site = tunnelled or "https://{}:{}".format(address, PORT)
+    return "{}/#{}".format(site, key or get_key())
 
 
 # --- finding videos ---
@@ -513,13 +520,16 @@ class _Server(ThreadingHTTPServer):
 
 
 class RemoteServer:
-    """Serves the page until it is closed, only in the network of the device."""
+    """Serves the page until it is closed: in the network of the device and, with
+    `tunnelled`, on the internet too."""
 
-    def __init__(self, player, address, browser=None, port=PORT):
+    def __init__(self, player, address, browser=None, port=PORT, tunnelled=False):
         self.address = address
         self._port = port
         self._remote = Remote(player, browser)
         self._server = None
+        self._tunnelled = tunnelled
+        self._tunnel = None
         self._closed = threading.Event()
         self._thread = threading.Thread(target=self._serve, daemon=True)
 
@@ -545,13 +555,24 @@ class RemoteServer:
             get_key()
             _address_path().write_text(self.address + "\n")
             self._server = server
+            tunnel.forget(tunnel_path())
+            if self._tunnelled and not self._closed.is_set():
+                self._tunnel = tunnel.Tunnel(
+                    "https://{}:{}".format(self.address, self._port),
+                    _tls_folder() / "ca.crt",
+                    tunnel_path(),
+                )
             if not self._closed.is_set():
                 server.serve_forever()
+            if self._tunnel:
+                self._tunnel.close()
             server.server_close()
             return
 
     def close(self):
         self._closed.set()
+        if self._tunnel:
+            self._tunnel.close()
         if self._server:
             # It would wait forever for a server that is about to start.
             threading.Thread(target=self._server.shutdown, daemon=True).start()

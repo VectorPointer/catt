@@ -57,6 +57,7 @@ from . import captions
 from . import instances
 from . import resume as resume_store
 from . import sponsorblock as sponsorblock_api
+from . import tunnel
 from . import watched
 from .resume import resume_key
 from .subs_info import SubsInfo
@@ -366,6 +367,13 @@ def cli(ctx, device):
     help="With -H: serve a web page to control the queue from a phone in the same "
     "network (see `catt remote`).",
 )
+@click.option(
+    "--remote-tunnel",
+    is_flag=True,
+    help="Like --remote, and make the page available on the internet too, through "
+    "Cloudflare (needs `cloudflared`, not an account): for phones that can't connect "
+    "to other devices of their network. Only who has the link can use it.",
+)
 @click.pass_obj
 def cast(settings, **kwargs):
     try:
@@ -539,8 +547,10 @@ def _cast(
     lyrics: bool = False,
     crossfade: float = 0,
     remote: bool = False,
+    remote_tunnel: bool = False,
     queue: list = None,
 ):
+    remote = remote or remote_tunnel
     if mark_watched:
         try:
             mark_watched = watched.parse_browser(mark_watched)
@@ -571,6 +581,7 @@ def _cast(
             lyrics=lyrics,
             crossfade=crossfade,
             remote=remote,
+            remote_tunnel=remote_tunnel,
             saved=queue,
         )
         return
@@ -873,6 +884,7 @@ def _cast_queue(
     lyrics,
     crossfade=0,
     remote=False,
+    remote_tunnel=False,
     saved=None,
 ):
     """Cast the videos of a YouTube playlist one after another (see playqueue.py)."""
@@ -944,7 +956,9 @@ def _cast_queue(
     if remote:
         address = get_local_ip(cst.device_info.host)
         if address:
-            server = RemoteServer(player, address, mark_watched)
+            server = RemoteServer(
+                player, address, mark_watched, tunnelled=remote_tunnel
+            )
             server.start()
         else:
             echo_warning("Local IP-address could not be determined: no remote")
@@ -1143,10 +1157,15 @@ def _track_position(
 @click.option(
     "--remote", is_flag=True, help="Control the queue from a phone (see `cast --help`)."
 )
+@click.option(
+    "--remote-tunnel",
+    is_flag=True,
+    help="The same, on the internet (see `cast --help`).",
+)
 @click.pass_context
 def resume(
     ctx, sb_actions, mark_watched, audio_track, subs_track, autoplay, lyrics, crossfade,
-    remote,
+    remote, remote_tunnel,
 ):  # fmt: skip
     entry = resume_store.last()
     if not entry:
@@ -1167,6 +1186,7 @@ def resume(
         lyrics=lyrics,
         crossfade=crossfade,
         remote=remote,
+        remote_tunnel=remote_tunnel,
         queue=resume_store.load_queue(entry.get("queue")),
     )
 
@@ -1192,10 +1212,14 @@ def lyrics(mode):
 @click.option(
     "--new-key", is_flag=True, help="Make a new link: the previous ones stop working."
 )
+@click.option(
+    "--lan", is_flag=True, help="The one for the local network, if there is a tunnel."
+)
 @click.pass_obj
-def remote_link(settings, new_key):
+def remote_link(settings, new_key, lan):
     """Print the link of the page that `cast -H --remote` serves while it casts a
-    queue. Whoever has it, in the same network, can control the queue."""
+    queue. Whoever has it, in the same network, can control the queue. With
+    `--remote-tunnel`, from anywhere."""
     device = settings["selected_device"]
     address = remote_page.get_address() or get_local_ip(
         device if is_ipaddress(device) else "192.168.1.1"
@@ -1203,7 +1227,14 @@ def remote_link(settings, new_key):
     fail_if_no_ip(address)
     if not remote_page.is_served(address):
         echo_warning("Nothing is being cast with --remote: it won't open until then")
-    click.echo(remote_page.link(address, remote_page.get_key(renew=new_key)))
+    tunnelled = None
+    if not lan:
+        try:
+            tunnelled = tunnel.get_address(remote_page.tunnel_path())
+        except CattUserError as e:
+            echo_warning("Link for the local network only: {}".format(e))
+    key = remote_page.get_key(renew=new_key)
+    click.echo(remote_page.link(address, key, tunnelled))
 
 
 @cli.command(short_help="List the audio and subtitle tracks of a local video.")

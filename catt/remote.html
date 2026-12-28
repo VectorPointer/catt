@@ -205,7 +205,7 @@ details.card .chips { margin-top: 10px; }
       </div>
       <input type="file" id="file" accept=".csv,.tsv,.txt,text/csv,text/plain" hidden>
     </details>
-    <details class="card">
+    <details class="card" id="trust">
       <summary data-text="trust_title"></summary>
       <p class="dim" data-text="trust_help"></p>
       <div class="chips"><a class="chip" href="/catt.crt" download="catt.crt" data-text="trust_get"></a></div>
@@ -329,6 +329,8 @@ try {
   else key = localStorage.getItem("key") || "";
 } catch (e) {}
 addEventListener("hashchange", () => location.reload());
+// Through a tunnel there is no warning to remove.
+if (location.hostname.endsWith(".trycloudflare.com")) document.getElementById("trust").remove();
 
 async function ask(path, data) {
   let answer, body;

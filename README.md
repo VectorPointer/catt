@@ -122,6 +122,18 @@ local addresses, so the browser warns the first time; go on, or install the
 certificate that the page offers (`/catt.crt`) in the phone as a CA certificate. It
 can't be used for other sites: the key that signed it is not kept.
 
+Some phones can't open it: those with a firewall that isolates them from the local
+network, or that refuse certificates like this one. `--remote-tunnel`, instead of
+`--remote`, also makes the page available through a [quick
+tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/)
+of Cloudflare. It needs `cloudflared`, but no account (it never uses yours), and:
+
+- the page is on the internet while something is being cast. Only who has the link
+  can use it, thanks to its key;
+- the traffic goes through Cloudflare, which could read it, key included;
+- the address is another one each time, so the link has to be opened again. `catt
+  remote` prints it, and `catt remote --lan` the one for the local network.
+
 What the device already has can't be changed, so the next song may be settled some
 time before it starts.
 

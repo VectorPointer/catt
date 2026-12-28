@@ -128,7 +128,7 @@ def main_error(text):
     return next((line for line in reversed(causes) if line), "")[:200]
 
 
-def kill_with_us(process):
+def kill_with_us(process, name="ffmpeg"):
     """Kill a process if catt is killed outright. _die_with_parent is not enough: an
     AppArmor profile for ffmpeg makes the kernel forget it, and a live stream would be
     downloaded forever. A shell waits for its input to close, which happens however
@@ -138,9 +138,9 @@ def kill_with_us(process):
             [
                 "sh", "-c",
                 # Not another process that got its number after it ended.
-                'read -r _; [ "$(cat "/proc/$1/comm" 2>/dev/null)" = ffmpeg ] '
+                'read -r _; [ "$(cat "/proc/$1/comm" 2>/dev/null)" = "$2" ] '
                 '&& kill -9 "$1"',
-                "sh", str(process.pid),
+                "sh", str(process.pid), name,
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,

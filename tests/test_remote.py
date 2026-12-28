@@ -1,4 +1,5 @@
 import json
+import os
 import socket
 import stat
 import tempfile
@@ -12,6 +13,8 @@ import requests
 
 from catt import remote
 from catt import tls
+from catt import tunnel
+from catt.error import CattUserError
 from catt.playqueue import Entry
 from catt.playqueue import PlayQueue
 
@@ -264,6 +267,60 @@ class TestRemote(unittest.TestCase):
         ):
             self.assertEqual(self.ask(path, body=body).status_code, code, (path, body))
         self.assertEqual(self.ask("/remote.py").status_code, 404)
+
+    def test_tunnel(self):
+        self.server.close()
+        bin = self.folder / "bin"
+        bin.mkdir()
+        fake = bin / "cloudflared"
+        fake.write_text(
+            "#!/bin/sh\n"
+            'echo "$HOME $TUNNEL_TOKEN $*" > "{0}/run"\n'
+            "echo 'INF |  https://one-two-three.trycloudflare.com  |' >&2\n"
+            'while [ ! -e "{0}/go" ]; do sleep 0.05; done\n'
+            "echo 'INF Registered tunnel connection connIndex=0' >&2\n"
+            "exec sleep 60\n".format(self.folder)
+        )
+        fake.chmod(0o755)
+        path = "{}:{}".format(bin, os.environ["PATH"])
+        env = mock.patch.dict(os.environ, {"PATH": path, "TUNNEL_TOKEN": "secret"})
+        env.start()
+        self.addCleanup(env.stop)
+        reachable = mock.patch(
+            "catt.tunnel._is_reachable", lambda _: (self.folder / "ok").exists()
+        )
+        reachable.start()
+        self.addCleanup(reachable.stop)
+        interval = mock.patch("catt.tunnel.CHECK_INTERVAL", 0.05)
+        interval.start()
+        self.addCleanup(interval.stop)
+        where = remote.tunnel_path()
+        self.assertIsNone(tunnel.get_address(where))
+        other = remote.RemoteServer(
+            self.player, "127.0.0.1", port=self.port, tunnelled=True
+        )
+        other.start()
+        self.addCleanup(other.close)
+        self.wait((self.folder / "run").exists)
+        # Not until it can be used.
+        for ready in "go", "ok":
+            with self.assertRaises(CattUserError):
+                tunnel.get_address(where, timeout=0.3)
+            (self.folder / ready).touch()
+        address = tunnel.get_address(where, timeout=5)
+        self.assertEqual(
+            remote.link("127.0.0.1", tunnelled=address),
+            "https://one-two-three.trycloudflare.com/#" + self.key,
+        )
+        ran = (self.folder / "run").read_text()
+        self.assertIn("https://127.0.0.1:{}".format(self.port), ran)
+        # Not the user's account.
+        self.assertNotIn("secret", ran)
+        self.assertFalse(ran.startswith(os.path.expanduser("~")))
+        process = other._tunnel._process
+        other.close()
+        self.wait(lambda: process.poll() is not None)
+        self.assertIsNone(tunnel.get_address(where))
 
     def test_waits_for_the_port(self):
         other = remote.RemoteServer(self.player, "127.0.0.1", port=self.port)
