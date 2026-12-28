@@ -562,7 +562,7 @@ def _accent(pixels):
 
 def _low_priority_child():
     # It is often done for the next song, while the computer is used.
-    os.nice(5)
+    os.nice(15)
     _die_with_parent()
 
 
