@@ -67,6 +67,7 @@ class Prepared(threading.Thread):
         self.lyrics = None
         # Whether it is a song, and it has a video: None if not known.
         self.is_song = self.has_video = None
+        self.lyrics_failed = False
         self.full_screen = False
         # Don't wait for the lyrics to be drawn: the video, then.
         self.quick = False
@@ -103,6 +104,7 @@ class Prepared(threading.Thread):
         if base:
             self.stream, self.segments = base.stream, base.segments
             self.lyrics, self.is_song = base.lyrics, base.is_song
+            self.lyrics_failed = base.lyrics_failed
             self.has_video = base.has_video
         else:
             self.stream = StreamInfo(
@@ -152,6 +154,7 @@ class Prepared(threading.Thread):
             # They are an extra: the video must play anyway. A database that is
             # down or answers something unexpected is not worth a failure.
             self.lyrics = None
+            self.lyrics_failed = True
 
     def wants_full_screen(self, mode):
         """Whether the lyrics replace the video in this mode."""
@@ -205,7 +208,9 @@ class Prepared(threading.Thread):
     def lyrics_kind(self):
         if not self.is_song or not self._mode:
             return None
-        return self.lyrics.kind if self.lyrics else "none"
+        if self.lyrics:
+            return self.lyrics.kind
+        return "failed" if self.lyrics_failed else "none"
 
     @property
     def has_lyrics_track(self):

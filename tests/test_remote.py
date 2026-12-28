@@ -24,7 +24,8 @@ def entries(*ids):
 
 class FakePlayer:
     def __init__(self, queue):
-        self.queue, self.playing, self.requests = queue, object(), []
+        self.queue, self.requests = queue, []
+        self.playing = SimpleNamespace(lyrics_kind="none")
         self.cst = mock.Mock(cc_name="TV", info={"volume_level": 0.4})
         self.cst.media_status = SimpleNamespace(
             player_state="PLAYING", adjusted_current_time=3.5, duration=10
@@ -108,6 +109,7 @@ class TestRemote(unittest.TestCase):
         self.assertEqual([e["id"] for e in state["queue"]], [A, B, C, D])
         self.assertEqual(state["current"], state["queue"][0]["key"])
         self.assertEqual((state["position"], state["volume"]), (3.5, 0.4))
+        self.assertEqual(state["lyrics_found"], "none")
         again = self.ask("/api/state?{}".format(state["version"])).json()
         self.assertNotIn("queue", again)
         self.queue.add(entries(A))

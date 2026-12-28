@@ -13,6 +13,7 @@ import math
 import os
 import re
 import subprocess
+import time
 import unicodedata
 
 import requests
@@ -24,6 +25,8 @@ from .hq_stream import SEGMENT_SECONDS
 
 API_URL = "https://lrclib.net/api/search"
 TIMEOUT = 8
+ATTEMPTS = 3
+MAX_WAIT = 5
 # Lyrics are timed for one recording: another one is out of sync, or worse.
 MAX_DURATION_DIFF = 3
 # Longer than this it is a full album, a concert or a mix.
@@ -72,7 +75,7 @@ def queries(info):
 
     def add(track, artist):
         track = _strip_brackets(track).strip(" \"'“”")
-        artist = re.split(r",|&| feat| ft", artist or "", flags=re.I)[0].strip()
+        artist = re.split(r",|&| x | feat| ft", artist or "", flags=re.I)[0].strip()
         if track and artist and (track, artist) not in found:
             found.append((track, artist))
 
@@ -89,6 +92,19 @@ def queries(info):
         # "Song - Artist"
         add(parts[0], parts[1])
     return found
+
+
+def _words(info):
+    title = _strip_brackets(info.get("title"))
+    if not re.search(r"\s[-–—|]\s", title):
+        # It doesn't say whose it is.
+        title += " " + _channel_artist(info.get("channel") or info.get("uploader"))
+    title = re.split(r"\s[|/]{1,2}\s", title)[0]
+    # Each word must be in the result.
+    title = re.sub(
+        r"\b(?:feat|ft|official|video|audio|lyrics?|x)\b\.?", " ", title, flags=re.I
+    )
+    return _norm(title).split()
 
 
 def _matches(result, info):
@@ -153,29 +169,39 @@ def parse_lrc(text, duration):
     ]
 
 
+def _search(params):
+    for attempt in range(ATTEMPTS):
+        resp = requests.get(
+            API_URL, params=params, headers={"User-Agent": "catt"}, timeout=TIMEOUT
+        )
+        if resp.status_code not in (429, 502, 503, 504) or attempt == ATTEMPTS - 1:
+            break
+        # Too many requests, or busy.
+        wait = resp.headers.get("Retry-After") or ""
+        time.sleep(min(int(wait) if wait.isdigit() else 2, MAX_WAIT))
+    resp.raise_for_status()
+    return resp.json()
+
+
 def find(info, duration, cuts=()):
     """The lyrics of a video's song, or None.
 
     `cuts` are the parts of the video without music, as (start, end): a music
     video with an intro is longer than the recording the lyrics are timed for, so
-    they are moved around those parts.
+    they are moved around those parts. Fails if the database can't be asked.
     """
     if not duration or duration > MAX_SONG:
         return None
     cuts = sorted(cuts)
     music = duration - sum(end - start for start, end in cuts)
     plain = None
-    for track, artist in queries(info)[:3]:
-        resp = requests.get(
-            API_URL,
-            params={"track_name": track, "artist_name": artist},
-            headers={"User-Agent": "catt"},
-            timeout=TIMEOUT,
-        )
-        if resp.status_code != 200:
-            # Too many requests, probably: more of them won't help.
-            break
-        results = [r for r in resp.json() if r.get("duration") and _matches(r, info)]
+    searches = [{"track_name": t, "artist_name": a} for t, a in queries(info)[:3]]
+    # At last, by any of the words: for titles written in another way.
+    searches.append({"q": " ".join(_words(info))})
+    for params in searches:
+        results = [
+            r for r in _search(params) if r.get("duration") and _matches(r, info)
+        ]
         for length, moved in ((duration, ()), (music, cuts)):
             near = sorted(
                 (

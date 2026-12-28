@@ -50,6 +50,25 @@ class TestFind(unittest.TestCase):
         info = {"title": "Song", "channel": "A - Topic"}
         self.assertEqual(lyrics.queries(info), [("Song", "A")])
 
+    def test_several_artists(self):
+        info = {
+            "title": "Some One x B & C - The Song (Some One Remix)",
+            "channel": "Some One",
+        }
+        self.assertEqual(lyrics.queries(info)[0], ("The Song", "Some One"))
+
+    def test_busy_is_not_the_same_as_no_lyrics(self):
+        busy = mock.Mock(status_code=429, headers={"Retry-After": "1"})
+        busy.raise_for_status.side_effect = lyrics.requests.HTTPError
+        good = mock.Mock(status_code=200, json=lambda: [result()])
+        with mock.patch.object(lyrics.time, "sleep") as sleep:
+            with mock.patch.object(lyrics.requests, "get", side_effect=[busy, good]):
+                self.assertEqual(lyrics.find(INFO, INFO["duration"]).kind, "synced")
+            sleep.assert_called_once_with(1)
+            with mock.patch.object(lyrics.requests, "get", return_value=busy):
+                with self.assertRaises(lyrics.requests.HTTPError):
+                    lyrics.find(INFO, INFO["duration"])
+
     def test_synced(self):
         found = self.find(result(duration=90), result())
         self.assertEqual(found.kind, "synced")
