@@ -111,8 +111,12 @@ the same network to:
 
 The link has a key that is always the same, so it can be kept in the home screen.
 Whoever has it, in your network, can control the queue; `catt remote --new-key` makes
-another. The page is plain HTTP, not encrypted: don't use it in networks you don't
-trust. When nothing is being cast with `--remote` there is nothing listening.
+another. When nothing is being cast with `--remote` there is nothing listening.
+
+The page is served with HTTPS (it needs `openssl`). No public authority certifies
+local addresses, so the browser warns the first time; go on, or install the
+certificate that the page offers (`/catt.crt`) in the phone as a CA certificate. It
+can't be used for other sites: the key that signed it is not kept.
 
 What the device already has can't be changed, so the next song may be settled some
 time before it starts.

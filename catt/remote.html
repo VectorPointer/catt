@@ -55,6 +55,7 @@ input[type=range]::-moz-range-thumb { width: 18px; height: 18px; border: 0; bord
 .chips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .chip { min-height: 38px; padding: 0 14px; border-radius: 19px; background: var(--raised); font-size: 14px; }
 .chip.on, .chip.main { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+a.chip { display: inline-flex; align-items: center; color: inherit; text-decoration: none; }
 .lyrics { margin-top: 6px; }
 .lyrics span { font-size: 14px; margin-right: 2px; }
 
@@ -196,6 +197,11 @@ details.card .chips { margin-top: 10px; }
       </div>
       <input type="file" id="file" accept=".csv,.tsv,.txt,text/csv,text/plain" hidden>
     </details>
+    <details class="card">
+      <summary data-text="trust_title"></summary>
+      <p class="dim" data-text="trust_help"></p>
+      <div class="chips"><a class="chip" href="/catt.crt" download="catt.crt" data-text="trust_get"></a></div>
+    </details>
   </section>
 </main>
 <div id="toast" class="gone" role="status"></div>
@@ -219,6 +225,8 @@ const TEXTS = {
     missing: "Not found:", limited: n => "Only the first " + n + " will be added",
     added: n => n === 1 ? "Added" : n + " videos added", loading: "Loading…",
     adding: "Adding…", read: n => n === 1 ? "1 song read" : n + " songs read",
+    trust_title: "Remove the security warning", trust_get: "Download the certificate",
+    trust_help: "The connection is encrypted, but the browser doesn't know this computer. Download its certificate and install it from the phone's settings: search for \u201cCA certificate\u201d. It is only valid for this page.",
     off_title: "Nothing is being cast", off_text: "Cast something from the computer, on the same Wi-Fi. This page connects by itself.",
     key_title: "This link is not valid", key_text: "Scan the code that the computer shows again.", connecting: "Connecting…",
     e_unavailable: "Not available on YouTube", e_not_youtube: "Only YouTube links can be added",
@@ -242,6 +250,8 @@ const TEXTS = {
     missing: "No encontradas:", limited: n => "Solo se añadirán las primeras " + n,
     added: n => n === 1 ? "Añadido" : n + " vídeos añadidos", loading: "Cargando…",
     adding: "Añadiendo…", read: n => n === 1 ? "1 canción leída" : n + " canciones leídas",
+    trust_title: "Quitar el aviso de seguridad", trust_get: "Descargar el certificado",
+    trust_help: "La conexión va cifrada, pero el navegador no conoce este PC. Descarga su certificado e instálalo desde los ajustes del móvil: busca «certificado de CA». Solo sirve para esta página.",
     off_title: "No se está emitiendo nada", off_text: "Emite algo desde el PC, en el mismo wifi. Esta página se conecta sola.",
     key_title: "Este enlace no vale", key_text: "Vuelve a escanear el código que muestra el PC.", connecting: "Conectando…",
     e_unavailable: "No está disponible en YouTube", e_not_youtube: "Solo se pueden añadir enlaces de YouTube",

@@ -11,6 +11,8 @@ import os
 import re
 import secrets
 import socket
+import ssl
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler
@@ -23,11 +25,13 @@ import yt_dlp
 
 from . import captions
 from . import resume
+from . import tls
 from .error import CattUserError
 from .playqueue import _Quiet
 from .playqueue import Entry
 from .playqueue import fetch_entries
 from .playqueue import PlaylistLink
+from .util import echo_warning
 
 # Always the same, so that the page can be kept in the phone's home screen. Out of the
 # range that the streams use.
@@ -35,6 +39,8 @@ PORT = 47800
 PAGE = Path(__file__).with_name("remote.html")
 MAX_BODY = 200_000
 REQUEST_TIMEOUT = 20
+# First byte of a TLS connection.
+TLS_HANDSHAKE = b"\x16"
 SEARCH_RESULTS = 12
 MAX_IMPORT = 300
 MAX_QUERY = 200
@@ -79,6 +85,10 @@ def get_key(renew=False):
     return key
 
 
+def _tls_folder():
+    return resume.state_dir() / "remote-tls"
+
+
 def _address_path():
     return resume.state_dir() / "remote-address"
 
@@ -103,7 +113,7 @@ def is_served(address):
 
 
 def link(address, key=None):
-    return "http://{}:{}/#{}".format(address, PORT, key or get_key())
+    return "https://{}:{}/#{}".format(address, PORT, key or get_key())
 
 
 # --- finding videos ---
@@ -376,6 +386,19 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def _goes_elsewhere(self):
+        """Nothing is told without encryption, only where to go. Browsers keep the
+        key of the link when they are sent there."""
+        if isinstance(self.connection, ssl.SSLSocket):
+            return False
+        host, port = self.server.server_address[:2]
+        self.send_response(308)
+        self.send_header("Location", "https://{}:{}/".format(host, port))
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        return True
+
     def _send(self, code, body, kind="application/json"):
         if not isinstance(body, bytes):
             body = json.dumps(body).encode()
@@ -400,7 +423,14 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlparse(self.path)
-        if url.path == "/":
+        if url.path == "/catt.crt":
+            # It is public, and phones may refuse to download it from a site that
+            # they don't trust yet.
+            certificate = (_tls_folder() / "ca.crt").read_bytes()
+            self._send(200, certificate, "application/x-x509-ca-cert")
+        elif self._goes_elsewhere():
+            pass
+        elif url.path == "/":
             self._send(200, PAGE.read_bytes(), "text/html")
         elif url.path != "/api/state":
             self._send(404, {"error": "unknown"})
@@ -409,17 +439,18 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         name = urlparse(self.path).path.removeprefix("/api/")
-        if not self._allowed():
-            return
-        action = getattr(self.server.remote, "do_" + name, None)
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
+        # Always read: otherwise the answer may be lost when the connection closes.
+        body = self.rfile.read(min(max(length, 0), 2 * MAX_BODY))
+        if self._goes_elsewhere() or not self._allowed():
+            return
+        action = getattr(self.server.remote, "do_" + name, None)
         if not action or not 0 <= length <= MAX_BODY:
             self._send(404 if not action else 413, {"error": "unknown"})
             return
-        body = self.rfile.read(length)
 
         def run():
             data = json.loads(body or b"{}", parse_constant=_no_constants)
@@ -445,6 +476,25 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, result)
 
 
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def finish_request(self, request, client_address):
+        # Here, in the thread of each connection: a slow one doesn't stop the others.
+        request.settimeout(REQUEST_TIMEOUT)
+        first = request.recv(1, socket.MSG_PEEK)
+        if first == TLS_HANDSHAKE:
+            with self.tls.wrap_socket(request, server_side=True) as secure:
+                super().finish_request(secure, client_address)
+        elif first:
+            super().finish_request(request, client_address)
+
+    def handle_error(self, request, client_address):
+        # Phones leave without saying goodbye, or don't trust the certificate.
+        if not isinstance(sys.exc_info()[1], OSError):
+            super().handle_error(request, client_address)
+
+
 class RemoteServer:
     """Serves the page until it is closed, only in the network of the device."""
 
@@ -460,14 +510,19 @@ class RemoteServer:
         self._thread.start()
 
     def _serve(self):
+        try:
+            context = tls.get_context(_tls_folder(), self.address)
+        except (CattUserError, OSError) as e:
+            echo_warning("No remote for the phone: {}".format(e))
+            return
         while not self._closed.is_set():
             try:
-                server = ThreadingHTTPServer((self.address, self._port), _Handler)
+                server = _Server((self.address, self._port), _Handler)
             except OSError:
                 # The catt that this one replaces may still be closing.
                 self._closed.wait(1)
                 continue
-            server.daemon_threads = True
+            server.tls = context
             server.remote = self._remote
             # Makes the folder too.
             get_key()

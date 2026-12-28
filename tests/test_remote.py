@@ -11,6 +11,7 @@ from unittest import mock
 import requests
 
 from catt import remote
+from catt import tls
 from catt.playqueue import Entry
 from catt.playqueue import PlayQueue
 
@@ -58,6 +59,7 @@ class TestRemote(unittest.TestCase):
         self.addCleanup(self.server.close)
         self.wait(lambda: self.server._server)
         self.key = remote.get_key()
+        self.ca = str(self.folder / "remote-tls" / "ca.crt")
 
     def wait(self, condition):
         deadline = time.monotonic() + 5
@@ -66,12 +68,12 @@ class TestRemote(unittest.TestCase):
             time.sleep(0.01)
 
     def ask(self, path, data=None, key=None, body=None):
-        url = "http://127.0.0.1:{}{}".format(self.port, path)
+        url = "https://127.0.0.1:{}{}".format(self.port, path)
         headers = {"X-Catt-Key": self.key if key is None else key}
         if data is None and body is None:
-            return requests.get(url, headers=headers, timeout=5)
+            return requests.get(url, headers=headers, timeout=5, verify=self.ca)
         body = json.dumps(data) if body is None else body
-        return requests.post(url, data=body, headers=headers, timeout=5)
+        return requests.post(url, data=body, headers=headers, timeout=5, verify=self.ca)
 
     def do(self, action, **data):
         answer = self.ask("/api/" + action, data)
@@ -114,10 +116,48 @@ class TestRemote(unittest.TestCase):
         self.player.playing = None
         self.assertTrue(self.ask("/api/state").json()["loading"])
 
+    def test_without_encryption(self):
+        url = "http://127.0.0.1:{}".format(self.port)
+        headers = {"X-Catt-Key": self.key}
+        for path in ("/", "/api/state"):
+            answer = requests.get(
+                url + path, headers=headers, timeout=5, allow_redirects=False
+            )
+            self.assertEqual((answer.status_code, answer.text), (308, ""))
+            self.assertEqual(
+                answer.headers["Location"], url.replace("http", "https") + "/"
+            )
+        requests.post(
+            url + "/api/next", "{}", headers=headers, timeout=5, allow_redirects=False
+        )
+        self.assertEqual(self.player.requests, [])
+        certificate = requests.get(url + "/catt.crt", timeout=5).text
+        self.assertEqual(certificate, Path(self.ca).read_text())
+        self.assertNotIn("PRIVATE", certificate)
+
+    def test_a_silent_connection_does_not_stop_others(self):
+        with socket.create_connection(("127.0.0.1", self.port)):
+            self.assertEqual(self.ask("/api/state").status_code, 200)
+
+    def test_certificate(self):
+        folder = self.folder / "remote-tls"
+        server = folder / "server.pem"
+        self.assertEqual(stat.S_IMODE(server.stat().st_mode), 0o600)
+        self.assertEqual({p.name for p in folder.iterdir()}, {"ca.crt", "server.pem"})
+        before = server.read_text()
+        tls.get_context(folder, "127.0.0.1")
+        self.assertEqual(server.read_text(), before)
+        tls.get_context(folder, "192.168.0.52")
+        made = server.read_text()
+        self.assertNotEqual(made, before)
+        # Another address of the same network.
+        tls.get_context(folder, "192.168.0.77")
+        self.assertEqual(server.read_text(), made)
+
     def test_link(self):
         self.assertEqual(remote.get_address(), "127.0.0.1")
         self.assertEqual(
-            remote.link("127.0.0.1"), "http://127.0.0.1:47800/#" + self.key
+            remote.link("127.0.0.1"), "https://127.0.0.1:47800/#" + self.key
         )
         (self.folder / "remote-address").write_text("203.0.113.7\n")
         self.assertIsNone(remote.get_address())
