@@ -89,6 +89,10 @@ the next one, sound and picture, leaving out the silence around them. This means
 - To the device it is a live stream: other apps (Google Home, `catt status`...) don't
   know the title or the length of what plays after the first video. Desktop media
   widgets do, through MPRIS.
+- "Next" doesn't cut the song either: with `--crossfade`, it goes on for some 15 to 20
+  seconds, which is what the device already has plus the time to prepare the mix, and
+  is mixed into the next one. "Next" again, meanwhile, jumps at once (a few seconds of
+  loading).
 - The device is only given some 25 seconds in advance. Jumping further ahead, or
   choosing another video, loads it, which takes a few seconds. So do videos over 20
   minutes.

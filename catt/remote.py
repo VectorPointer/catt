@@ -227,6 +227,7 @@ class Remote:
             "position": (status and status.adjusted_current_time) or 0,
             "duration": (status and status.duration) or current.duration,
             "volume": info.get("volume_level"),
+            "mixing": self._player.mixing,
             "lyrics": captions.get_mode(),
             # Of the current one: synced, plain, none, failed or None (not a song).
             "lyrics_found": playing and playing.lyrics_kind,

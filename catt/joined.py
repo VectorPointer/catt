@@ -19,7 +19,9 @@ other apps (Google Home...) can't show how much is left.
 """
 
 import array
+import copy
 import functools
+import itertools
 import math
 import os
 import re
@@ -52,6 +54,12 @@ SEEK_TIMEOUT = 5
 AHEAD = 24
 # The same, while something is about to change: what it has can't be changed.
 AHEAD_OF_CHANGE = 18
+# To mix the next one before the end: how much of the stream the device already has,
+# measured (it can be told that the rest is different), and what it takes, at least, to
+# prepare the mix and for the device to know of it.
+DOWNLOADED = 10
+HURRY = 14
+POLL = 5
 # It can't jump to the very end of what it has been given.
 SEEK_EDGE = 10
 PUMP_INTERVAL = 0.5
@@ -413,7 +421,11 @@ class Bridge(_Clip):
 class _Item:
     """A segment of the stream."""
 
+    _keys = itertools.count()
+
     def __init__(self, duration, url, new, pts, shown):
+        # In the names of its subtitles.
+        self.key = next(self._keys)
         self.duration = duration
         self.url = url
         # Whether it doesn't follow the previous one, for the decoder.
@@ -511,8 +523,12 @@ class _Files(dict):
     def __init__(self, make):
         super().__init__()
         self._make = make
+        # When it asked for the playlist.
+        self.polled = float("-inf")
 
     def get(self, name, default=None):
+        if name.endswith("-video.m3u8"):
+            self.polled = time.monotonic()
         return functools.partial(self._make, name) if name.endswith(".vtt") else default
 
 
@@ -530,6 +546,8 @@ class _Part:
         self.end = None
         # It is the previous one, in another version.
         self.replaces = replaces
+        # The rest of it is not in the stream any more.
+        self.cut = False
 
 
 class _Listener:
@@ -576,6 +594,7 @@ class JoinedCast:
         self._closing = self._ended = False
         self._joining = None
         self._replacing = None
+        self._hurrying = None
         # Where a seek should land, until it does.
         self._target = None
         self._load_options = {}
@@ -660,7 +679,7 @@ class JoinedCast:
             if not 0 <= index < len(self._parts):
                 continue
             part = self._parts[index]
-            if part.prepared is not prepared:
+            if part.prepared is not prepared or (index < self._current and part.cut):
                 continue
             status = self._cst.media_status
             if status.content_id != self._url or status.player_state not in BUSY:
@@ -832,14 +851,14 @@ class JoinedCast:
         ]  # fmt: skip
         for slot in (None, *range(SUBTITLE_SLOTS + 1)):
             lines = list(header)
-            for number, item in enumerate(self._items):
+            for item in self._items:
                 if item.new:
                     lines.append("#EXT-X-DISCONTINUITY")
                 lines.append("#EXTINF:{:.6f},".format(item.duration))
                 lines.append(
                     item.url
                     if slot is None
-                    else "{}-{}-{}.vtt".format(self._name, slot, number)
+                    else "{}-{}-{}.vtt".format(self._name, slot, item.key)
                 )
             if self._ended:
                 lines.append("#EXT-X-ENDLIST")
@@ -853,10 +872,10 @@ class JoinedCast:
         with self._lock:
             if not match or match[1] != self._name or not self._folder:
                 return
-            number = int(match[3])
-            if number >= len(self._items):
+            key = int(match[3])
+            item = next((item for item in self._items if item.key == key), None)
+            if not item:
                 return
-            item = self._items[number]
         text = self._subtitles.vtt(item, int(match[2]))
         try:
             self._write_file(name, text)
@@ -908,6 +927,8 @@ class JoinedCast:
         with self._lock:
             if not self._url or self._closing or self._joining or self._replacing:
                 return None
+            if self._hurrying:
+                return None
             if self._current != len(self._parts) - 1:
                 return None
             status = self._cst.media_status
@@ -919,7 +940,8 @@ class JoinedCast:
         """Whether the device has been told to play it after the current one."""
         with self._lock:
             parts = [p.prepared for p in self._parts[self._current :]]
-            return prepared in parts or prepared in (self._joining, self._replacing)
+            pending = (self._joining, self._replacing, self._hurrying)
+            return prepared in parts or prepared in pending
 
     def join(self, prepared):
         """Add the video that goes after the last one (in the background)."""
@@ -967,25 +989,105 @@ class JoinedCast:
             if track is None or prepared.stopped:
                 self.finish()
                 return
-            last = self._parts[-1]
-            if transition:
-                begins = self._planned
-                self._add_clip(
-                    transition,
-                    (old.prepared, old.segments[old.tail][0]),
-                    (prepared, transition.origin),
-                    transition.switch,
-                )
-                start, origin = begins + transition.switch, begins - transition.origin
-                first = transition.resume
-            else:
+            if not transition:
                 old.add_to(self._plan, old.tail, _at(old.segments, old.end - 0.05) + 1)
-                first = _at(track.segments, track.start)
-                start = self._planned
-                origin = start - track.segments[first][0]
-            last.end = start
-            self._parts.append(_Part(track, start, origin))
-            track.add_to(self._plan, first, track.tail, new=True)
+            self._append(old, track, transition)
+
+    def _append(self, old, track, transition):
+        """Add a track after what is planned."""
+        if transition:
+            begins = self._planned
+            self._add_clip(
+                transition,
+                (old.prepared, old.segments[old.tail][0]),
+                (track.prepared, transition.origin),
+                transition.switch,
+            )
+            start, origin = begins + transition.switch, begins - transition.origin
+            first = transition.resume
+        else:
+            first = _at(track.segments, track.start)
+            start = self._planned
+            origin = start - track.segments[first][0]
+        self._parts[-1].end = start
+        self._parts.append(_Part(track, start, origin))
+        track.add_to(self._plan, first, track.tail, new=True)
+
+    def hurry(self, prepared):
+        """Go on with the next video as soon as possible without a gap: from the first
+        moment that the device hasn't downloaded yet (in the background; see `has`).
+        Returns False if it can't be done, and True too if it was about to come."""
+        with self._lock:
+            if not self._url or self._ended or self._hurrying:
+                return False
+            if self._joining or self._replacing:
+                return False
+            status = self._cst.media_status
+            if status.content_id != self._url or status.player_state != "PLAYING":
+                return False
+            now = self._time(status)
+            part = self._parts[self._current]
+            following = self._parts[self._current + 1 :]
+            if following and following[0].prepared is not prepared:
+                return False
+            # Until it asks again, it goes on with what it knows.
+            waited = time.monotonic() - self._server.on_request.polled
+            unaware = max(0, POLL - waited) if waited < 2 * POLL else POLL
+            earliest = now + max(HURRY, DOWNLOADED + unaware + 1)
+            urls = {
+                part.prepared.hq.url.rpartition("/")[0]
+                + "/"
+                + os.path.basename(path): i
+                for i, (_, _, path) in enumerate(part.track.segments)
+            }
+            moment, found = 0.0, None
+            items, told = self._items + self._plan, len(self._items)
+            for index, item in enumerate(items):
+                if moment >= earliest and item.url in urls:
+                    found = index, urls[item.url], moment
+                    break
+                moment += item.duration
+            if not found or found[1] < 1:
+                return bool(following)
+            index, cut, moment = found
+            before = items, self._parts, self._closing
+            self._items, self._plan = items[:index], []
+            if index > told:
+                self._items, self._plan = items[:told], items[told:index]
+            else:
+                self._published = moment
+            self._parts = self._parts[: self._current + 1]
+            self._closing = False
+            self._hurrying = prepared
+            self._write()
+            self._start(self._hurry, part, cut, prepared, before)
+            return True
+
+    def _hurry(self, url, part, cut, prepared, before):
+        old = copy.copy(part.track)
+        track = transition = None
+        try:
+            track = Track(prepared, self._mix if prepared.is_song else 0)
+            if self._mix and track.mix:
+                old.tail, old.mix = cut, self._mix
+                old.end = min(old.end, old.segments[cut][0] + self._mix)
+                old.segments = old.segments[: _at(old.segments, old.end) + 2]
+                old.rate = old.rate or _first_pts(old.segments[cut][2])[2]
+                transition = Transition(old, track, self._folder, self._new_name("mix"))
+        except (FormatError, OSError, TypeError):
+            pass
+        with self._lock:
+            if self._url != url:
+                return
+            self._hurrying = None
+            if track is None or prepared.stopped:
+                # As it was.
+                items, self._parts, self._closing = before
+                self._plan = items[len(self._items) :]
+                return
+            part.cut = True
+            self._append(old, track, transition)
+            self._publish(self._time(self._cst.media_status) + AHEAD)
 
     def replace(self, prepared, other):
         """Go on with another version of the video that is playing (in the

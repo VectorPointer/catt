@@ -200,6 +200,57 @@ class TestJoined(Base):
         self.cast.load(self.b, 0, join=True)
         self.assertEqual(len(self.device.loaded), 3)
 
+    def test_the_next_one_before_the_end(self):
+        self.cast.load(self.a, 0, join=True)
+        self.at(1.5)
+        self.assertEqual(self.read().count("EXTINF"), 5)
+        c = stream(self.folder, "c", [6] * 10)
+        self.assertTrue(self.cast.hurry(c))
+        self.assertTrue(self.cast.has(c))
+        self.assertFalse(self.cast.hurry(c))
+        self.wait(lambda: not self.cast._hurrying)
+        self.at(2)
+        # The device has just asked: it has until 11.5 and will ask in 5 seconds.
+        self.assertEqual(
+            re.findall(r"tv/(\w)/s0000(\d)", self.read()),
+            [("a", "0"), ("a", "1"), ("a", "2"), ("c", "0"), ("c", "1")],
+        )
+        self.assertEqual(self.cast.media_status.content_id, self.a.hq.url)
+        self.at(18.5)
+        self.assertEqual(self.cast.media_status.idle_reason, "FINISHED")
+        self.assertFalse(self.cast.load(c, 0, join=True))
+        self.assertEqual(self.cast.media_status.adjusted_current_time, 0.5)
+        self.assertEqual((len(self.device.loaded), self.device.seeks), (1, []))
+        # The rest of the first one isn't there to go back to it.
+        self.cast.load(self.a, 0, join=True)
+        self.assertEqual(len(self.device.loaded), 2)
+
+    def test_hurry_when_the_next_one_was_there(self):
+        self.cast.load(self.a, 20, join=True)
+        self.join(self.b)
+        self.at(22)
+        self.assertFalse(self.cast.hurry(self.a))
+        self.assertTrue(self.cast.hurry(self.b))
+        self.wait(lambda: not self.cast._hurrying)
+        self.assertLess(self.cast._parts[1].start, 45)
+        self.assertEqual(len(self.cast._parts), 2)
+        # It is about to come anyway.
+        self.at(self.cast._parts[1].start - 8)
+        self.assertTrue(self.cast.hurry(self.b))
+        self.assertIsNone(self.cast._hurrying)
+        self.device.state = "PAUSED"
+        self.assertFalse(self.cast.hurry(self.b))
+
+    def test_a_failed_hurry_changes_nothing(self):
+        self.cast.load(self.a, 0, join=True)
+        before = [item.url for item in self.cast._items + self.cast._plan]
+        broken = stream(self.folder, "x", [])
+        self.assertTrue(self.cast.hurry(broken))
+        self.wait(lambda: not self.cast._hurrying)
+        self.assertFalse(self.cast.has(broken))
+        after = [item.url for item in self.cast._items + self.cast._plan]
+        self.assertEqual(before, after)
+
     def test_seeks_that_need_to_load(self):
         self.cast.load(self.a, 0, join=True)
         self.cast.seek(40)
@@ -336,14 +387,14 @@ class TestJoined(Base):
 
 
 class TestQueue(Base):
-    def test_joins_the_queue(self):
+    def player(self, parts):
         folder = self.folder
 
         class Streamed(FakePrepared):
             def start(self):
                 super().start()
                 if self.entry:
-                    made = stream(folder, self.entry.video_id, [5, 5])
+                    made = stream(folder, self.entry.video_id, [5] * parts)
                     self.hq = made.hq
                     self.hq.succeeded, self.hq.description = True, "HD"
                     self.hq.wait_until_remuxed = lambda timeout: True
@@ -366,6 +417,32 @@ class TestQueue(Base):
         )  # fmt: skip
         thread = threading.Thread(target=player.run, daemon=True)
         thread.start()
+        return player, thread, titles
+
+    def test_next(self):
+        player, thread, titles = self.player(12)
+        self.wait(lambda: titles == [A] and player._preload)
+        self.wait(lambda: player._preload.ready.is_set())
+        player.request("next")
+        self.wait(lambda: player.mixing and not player.cst._hurrying)
+        self.assertEqual((titles, len(self.device.loaded)), ([A], 1))
+        self.device.now = player.cst._parts[1].start + 0.1
+        self.wait(lambda: titles == [A, B] and player._preload)
+        self.assertFalse(player.mixing)
+        self.assertEqual((len(self.device.loaded), self.device.seeks), (1, []))
+        # Again, twice: it doesn't wait.
+        self.wait(lambda: player._preload.ready.is_set())
+        player.request("next")
+        self.wait(lambda: player.mixing)
+        player.request("next")
+        self.wait(lambda: titles == [A, B, C])
+        self.assertEqual(len(self.device.loaded) + len(self.device.seeks), 2)
+        self.device.state, self.device.reason = "IDLE", "CANCELLED"
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+
+    def test_joins_the_queue(self):
+        player, thread, titles = self.player(2)
         for count, moment in ((1, 11), (2, 21), (3, 29)):
             self.wait(lambda: len(titles) == count)
             self.wait(lambda: player.cst._closing or len(player.cst._parts) > count)
@@ -427,6 +504,15 @@ class TestMix(Base):
             total + mix.origin, new.segments[mix.resume][0], delta=0.05
         )
         self.assert_continuous(old, old.tail, mix, new)
+
+    def test_a_mix_before_the_end(self):
+        song = self.song("a", 440, "640x360", 24, "0")
+        old, new = Track(song, 5), Track(self.song("b", 660, "320x240", 30, "0"), 5)
+        old.tail, old.end = 4, old.segments[4][0] + 5
+        old.segments = old.segments[: joined._at(old.segments, old.end) + 2]
+        mix = joined.Transition(old, new, self.folder, "mix")
+        self.assertLess(mix.switch, 4)
+        self.assert_continuous(old, 4, mix, new)
 
     def test_a_bridge(self):
         song = self.song("a", 440, "640x360", 24, "0")

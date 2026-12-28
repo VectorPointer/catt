@@ -324,6 +324,8 @@ class QueuePlayer:
         self._preload = None
         self._preload_failures = 0
         self._playing = None
+        # The next one, when it was asked for and is being mixed with this one.
+        self._hurried = None
         # The previous video, kept to go back to it at once.
         self._behind = None
         self._skipper = None
@@ -708,7 +710,7 @@ class QueuePlayer:
             )  # fmt: skip
 
         gone = 0
-        outcome = None
+        outcome = self._hurried = None
         try:
             while True:
                 self._wake.wait(POLL_INTERVAL)
@@ -759,9 +761,15 @@ class QueuePlayer:
                 ):
                     self._seek(0)
                     position, seeked_at = 0, now
+                elif command and self._hurry(command):
+                    click.echo("Mixing into the next one...")
                 elif command:
                     resume_store.forget(key)
                     return command
+                elif self._hurried and not self.cst.has(self._hurried):
+                    # It could not be mixed.
+                    resume_store.forget(key)
+                    return "next"
                 if state == "PLAYING":
                     self._played += now - last_check
                     if duration and position > duration + OVERDUE:
@@ -794,8 +802,33 @@ class QueuePlayer:
             save()
             raise
         finally:
+            self._hurried = None
             if outcome != "swap":
                 self._drop_swap()
+
+    def _hurry(self, command):
+        """Mix the next video with this one, instead of loading it, which takes the
+        device some 5 seconds. Asking again while it waits loads it."""
+        near, target = self._preload, self._target
+        if self._hurried or not near or command == "previous":
+            return False
+        if command == "jump" and target is not self.queue.upcoming:
+            return False
+        if not near.ready.is_set() or near.error or not near.complete:
+            return False
+        if not self._can_join(near) or not self.queue.give(near.entry):
+            return False
+        if not self.cst.hurry(near):
+            return False
+        self._target = None
+        self._drop_swap()
+        self._hurried = near
+        return True
+
+    @property
+    def mixing(self):
+        """Whether the next one is about to be heard, because it was asked for."""
+        return self._hurried is not None
 
     def _save_queue(self):
         version, entries = self.queue.version, list(self.queue.entries)
@@ -829,6 +862,9 @@ class QueuePlayer:
                 setattr(self, name, None)
         if self._swap and self.cst.has(self._swap):
             self._outdated = self._swap
+            return
+        if self._hurried:
+            # There is no time for this one.
             return
         self._drop_swap()
         if prepared.wants_full_screen(mode) != prepared.full_screen:
