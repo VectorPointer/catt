@@ -72,8 +72,9 @@ the next one, sound and picture, leaving out the silence around them. This means
 - To the device it is a live stream: other apps (Google Home, `catt status`...) don't
   know the title or the length of what plays after the first video. Desktop media
   widgets do, through MPRIS.
-- Choosing another video, or turning on subtitles for one that is not the first,
-  loads it separately, which takes a few seconds. So do videos over 20 minutes.
+- The device is only given some 25 seconds in advance. Jumping further ahead, or
+  choosing another video, loads it, which takes a few seconds. So do videos over 20
+  minutes.
 
 ### Lyrics (`--lyrics`, `catt lyrics`)
 
@@ -82,8 +83,9 @@ the next one, sound and picture, leaving out the silence around them. This means
 
 With `-H --lyrics`, catt looks for the lyrics of the songs cast from YouTube in
 [LRCLIB](https://lrclib.net), a free lyrics database (it is sent the title and the
-artist). `catt lyrics MODE` chooses how they are shown, and is remembered; a change
-applies at once to the song being cast:
+artist). `catt lyrics MODE` chooses how they are shown, and is remembered. A change
+also applies to the song being cast, without stopping it: subtitles at once, and
+going to or from full screen in about half a minute.
 
 - `auto` (default): full screen, next to the cover and coloured as they are sung,
   for songs whose video is just a picture. Real videos are left alone.
