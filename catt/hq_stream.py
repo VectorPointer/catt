@@ -20,6 +20,7 @@ import ctypes
 import functools
 import glob
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -369,6 +370,32 @@ class HQStream:
     @property
     def succeeded(self):
         return self._ffmpeg is not None and self._ffmpeg.poll() == 0
+
+    @property
+    def problem(self):
+        """Why the stream was cut before its end, or None if it wasn't."""
+        if not self.finished_remuxing:
+            return None
+        failed = not self.succeeded
+        if not failed and not self.live:
+            # ffmpeg skips what it can't download, and says that it went well.
+            failed = bool(self.duration) and self._served() < self.duration * 0.9
+        if not failed and not self.live:
+            return None
+        lines = re.sub(r"\[\w+ @ \w+\] |https?://\S+", "", self._ffmpeg_error())
+        lines = [line.strip(" :'") for line in lines.splitlines()]
+        # The site's answer says more than what ffmpeg could not do then.
+        causes = [line for line in lines if "HTTP error" in line] or lines
+        cause = next((line for line in reversed(causes) if line), "")
+        return "the video was cut" + (": " + cause[:200] if cause else "")
+
+    def _served(self):
+        """Seconds of video in the playlist."""
+        try:
+            with open(os.path.join(self._dir, "index.m3u8")) as f:
+                return sum(map(float, re.findall(r"#EXTINF:([\d.]+)", f.read())))
+        except (OSError, TypeError):
+            return 0
 
     def _serve(self, server):
         self._servers.append(server)

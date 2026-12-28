@@ -808,6 +808,7 @@ def _cast(
                 content_id,
                 skipper,
                 tracks={"audio_track": audio_track, "subs_track": subs_track},
+                served=hq_stream,
             )
         elif mark_watched:
             # Without -b catt exits right away: mark it before leaving.
@@ -953,6 +954,18 @@ def _wait_until_playing(cst, content_id, timeout):
     return False
 
 
+def _why_it_failed(status, served):
+    """The cause, if playback didn't stop because it ended or someone stopped it."""
+    reason = status.idle_reason
+    cut = served and served.problem
+    if reason == "ERROR":
+        cause = cut or "it can't play this video, or lost the connection to it"
+        return "The Chromecast stopped with an error: " + cause
+    if cut and reason != "CANCELLED":
+        return "Playback stopped too early: " + cut
+    return None
+
+
 def _track_position(
     cst,
     stream,
@@ -964,10 +977,12 @@ def _track_position(
     content_id,
     skipper=None,
     tracks=None,
+    served=None,
 ):
     """Block until playback of our media stops, saving the position so it can be
     resumed, and skipping SponsorBlock segments. Returns when it ends, is
-    stopped, or another video replaces it."""
+    stopped, or another video replaces it; raises CastError if it fails.
+    `served`: the HQStream it plays, if any."""
     title = title or stream.video_title
     position = start_position
     duration = stream.duration
@@ -1028,9 +1043,14 @@ def _track_position(
                 # the device alone.
                 break
             if stopped:
+                problem = _why_it_failed(status, served)
+                if problem and not superseded:
+                    raise CastError(problem)
                 if status.idle_reason == "FINISHED":
                     resume_store.forget(key)
                     return
+                if not superseded:
+                    click.echo("Playback was stopped.")
                 break
             timeout = skip_segments() if skipper else RESUME_SAVE_INTERVAL
             if time.monotonic() - last_save >= RESUME_SAVE_INTERVAL:
