@@ -151,6 +151,14 @@ class ProtectedError(CastError):
         super().__init__("This video is protected with DRM, it can't be cast")
 
 
+class UnreadableError(CastError):
+    """Not worth sending it to the device, which would fail without saying why."""
+
+    def __init__(self, cause):
+        message = "The video of this page can't be read"
+        super().__init__(message + (": " + cause if cause else ""))
+
+
 class RemoteStream(LocalStream):
     """A video of a website, served as HLS. `plan.direct` says if there is no need
     to, and its URL can be loaded as it is."""
@@ -158,12 +166,15 @@ class RemoteStream(LocalStream):
     def __init__(self, info, formats, local_ip, port, cookies=lambda url: None):
         video, audio = formats
         self._args = input_args(video, cookies(video["url"]))
-        data = probe(video["url"], self._args)
+        errors = []
+        data = probe(video["url"], self._args, errors)
         container = ((data or {}).get("format") or {}).get("format_name", "")
         plan = make_plan(video["url"], data, container=_extension(container))
         if plan is None:
             if has_drm(video):
                 raise ProtectedError()
+            if errors:
+                raise UnreadableError(errors[0])
             raise ValueError("there is no video in it")
         plan.duration = info.get("duration") or plan.duration
         # The subtitles of the site are loaded apart.

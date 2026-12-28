@@ -71,6 +71,7 @@ CONFIG_PATH = Path(CONFIG_DIR, "catt.cfg")
 STATE_PATH = Path(CONFIG_DIR, "state.json")
 
 WAIT_PLAY_TIMEOUT = 30
+LOAD_ERROR_GRACE = 2
 # Id of a subtitle file next to a video, among the tracks of the video.
 EXTERNAL_TRACK = 500
 
@@ -495,7 +496,7 @@ def _relay(stream, page_url):
         if better:
             relay = RemoteStream(info, (better, None), *args)
     except ValueError:
-        # Not a video, or ffprobe can't read it: let the device try.
+        # Not a video, or there is no ffprobe: let the device try.
         return None, None
     if relay.plan.direct:
         click.echo("Casting {}.".format(relay.description))
@@ -642,7 +643,7 @@ def _cast(
                 entry = 0
             stream.set_playlist_entry(entry)
 
-    if hq and not stream.is_local_file and not playlist_playback:
+    if hq and not stream.is_local_file and not playlist_playback and not media_is_image:
         formats = stream.hq_formats
         if formats:
             fail_if_no_ip(stream.local_ip)
@@ -715,13 +716,13 @@ def _cast(
 
             click.echo("Casting {} file {}...".format(local_or_remote, video_url))
             echo_thumbnail(stream.video_thumbnail)
-            click.echo(
-                '{} "{}" on "{}"...'.format(
-                    "Showing" if media_is_image else "Playing",
-                    title or stream.video_title,
-                    cst.cc_name,
-                )
+            announcement = '{} "{}" on "{}"...'.format(
+                "Showing" if media_is_image else "Playing",
+                title or stream.video_title,
+                cst.cc_name,
             )
+            # If we wait for it to start, don't say it before it does.
+            click.echo("Waiting for the device..." if tracking else announcement)
             if volume is not None:
                 cst.volume(volume / 100.0)
 
@@ -777,6 +778,7 @@ def _cast(
             if not _wait_until_playing(cst, content_id, WAIT_PLAY_TIMEOUT):
                 raise CliError("Playback of {} file has failed".format(local_or_remote))
             _RUN["playing"] = True
+            click.echo(announcement)
             if hq_stream:
                 published = captions.Captions(cst)
                 published.show(content_id, media_info.get("tracks", ()))
@@ -945,10 +947,19 @@ def _wait_until_playing(cst, content_id, timeout):
     """Wait until *our* media is playing. Another video may still be playing on
     the device when we load ours, so its PLAYING state must not count."""
     deadline = time.monotonic() + timeout
+    failed_at = None
     while time.monotonic() < deadline:
         status = cst.media_status
-        if _is_ours(status, content_id) and status.player_state == "PLAYING":
+        ours = _is_ours(status, content_id)
+        if ours and status.player_state == "PLAYING":
             return True
+        if ours and status.player_state == "IDLE" and status.idle_reason == "ERROR":
+            # For a moment, it may be about the same video cast before.
+            failed_at = failed_at or time.monotonic()
+            if time.monotonic() - failed_at > LOAD_ERROR_GRACE:
+                return False
+        else:
+            failed_at = None
         cst.wait_for(["PLAYING"], timeout=1)
         time.sleep(0.2)
     return False

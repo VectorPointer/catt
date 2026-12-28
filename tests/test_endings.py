@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -56,6 +57,23 @@ class Endings(unittest.TestCase):
         self.assertTrue(self.forgotten)
         self.track("CANCELLED", served("cut"))
         self.track(None, served())
+
+
+class Starting(unittest.TestCase):
+    def wait(self, state, reason=None):
+        status = SimpleNamespace(content_id="x", player_state=state, idle_reason=reason)
+        cst = SimpleNamespace(media_status=status, wait_for=lambda *a, **k: False)
+        with mock.patch.object(cli, "LOAD_ERROR_GRACE", 0.3):
+            started = time.monotonic()
+            return cli._wait_until_playing(cst, "x", 1), time.monotonic() - started
+
+    def test_starts(self):
+        self.assertTrue(self.wait("PLAYING")[0])
+
+    def test_an_error_does_not_wait_for_the_timeout(self):
+        result, seconds = self.wait("IDLE", "ERROR")
+        self.assertFalse(result)
+        self.assertLess(seconds, 0.9)
 
 
 class Problem(unittest.TestCase):

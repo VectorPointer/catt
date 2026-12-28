@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from catt import remote_stream
+from catt.error import CastError
 from catt.remote_stream import better_file
 from catt.remote_stream import has_drm
 from catt.remote_stream import input_args
@@ -65,6 +66,25 @@ class InputArgs(unittest.TestCase):
     def test_headers_cannot_add_others(self):
         args = input_args(fmt("a", http_headers={"Referer": "x\r\nEvil: 1"}))
         self.assertEqual(args[args.index("-headers") + 1].count("\r\n"), 1)
+
+
+class Unreadable(unittest.TestCase):
+    def open(self, data, errors):
+        def probe(url, args, found):
+            found.extend(errors)
+            return data
+
+        video = fmt("a", height=720)
+        with mock.patch.object(remote_stream, "probe", side_effect=probe):
+            remote_stream.RemoteStream({}, (video, None), "127.0.0.1", 1)
+
+    def test_says_the_cause(self):
+        with self.assertRaisesRegex(CastError, "can't be read: HTTP error 403"):
+            self.open(None, ["HTTP error 403 Forbidden"])
+
+    def test_not_a_video(self):
+        with self.assertRaises(ValueError):
+            self.open({"streams": []}, [])
 
 
 class HasDrm(unittest.TestCase):

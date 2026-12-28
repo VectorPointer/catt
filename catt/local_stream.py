@@ -31,6 +31,7 @@ from typing import Optional
 from .captions import text_track
 from .error import FormatError
 from .hq_stream import _die_with_parent
+from .hq_stream import main_error
 from .hq_stream import SEGMENT_SECONDS
 from .hq_stream import HQStream
 
@@ -149,8 +150,9 @@ def pick(tracks, prefs, allow_off=False):
     return False, None
 
 
-def probe(path, options=()):
-    """ffprobe's view of the file's streams and format, or None."""
+def probe(path, options=(), errors=None):
+    """ffprobe's view of the file's streams and format, or None. The cause is added
+    to the list `errors`."""
     if not shutil.which("ffprobe"):
         return None
     try:
@@ -162,7 +164,13 @@ def probe(path, options=()):
             capture_output=True, check=True, timeout=60,
         ).stdout  # fmt: skip
         return json.loads(out)
-    except (subprocess.SubprocessError, OSError, ValueError):
+    except (subprocess.SubprocessError, OSError, ValueError) as e:
+        if errors is not None:
+            if isinstance(e, subprocess.TimeoutExpired):
+                errors.append("it takes too long to answer")
+            else:
+                stderr = getattr(e, "stderr", None) or b""
+                errors.append(main_error(stderr.decode(errors="replace")))
         return None
 
 

@@ -117,6 +117,17 @@ def _die_with_parent():
         pass
 
 
+def main_error(text):
+    """The line of ffmpeg's errors that says the cause, without URLs; or ""."""
+    text = re.sub(r"\[\w+ @ \w+\] |https?://\S+", "", text)
+    lines = [line.strip(" :'") for line in text.splitlines()]
+    # The site's answer says more than what ffmpeg could not do then.
+    causes = [
+        line for line in lines if re.search("HTTP error|Server returned", line)
+    ] or lines
+    return next((line for line in reversed(causes) if line), "")[:200]
+
+
 def kill_with_us(process):
     """Kill a process if catt is killed outright. _die_with_parent is not enough: an
     AppArmor profile for ffmpeg makes the kernel forget it, and a live stream would be
@@ -382,12 +393,8 @@ class HQStream:
             failed = bool(self.duration) and self._served() < self.duration * 0.9
         if not failed and not self.live:
             return None
-        lines = re.sub(r"\[\w+ @ \w+\] |https?://\S+", "", self._ffmpeg_error())
-        lines = [line.strip(" :'") for line in lines.splitlines()]
-        # The site's answer says more than what ffmpeg could not do then.
-        causes = [line for line in lines if "HTTP error" in line] or lines
-        cause = next((line for line in reversed(causes) if line), "")
-        return "the video was cut" + (": " + cause[:200] if cause else "")
+        cause = main_error(self._ffmpeg_error())
+        return "the video was cut" + (": " + cause if cause else "")
 
     def _served(self):
         """Seconds of video in the playlist."""
