@@ -48,6 +48,9 @@ PRELOAD_LONG_BEFORE = 90
 # takes a few seconds), or end the stream if it is not ready by then.
 JOIN_BEFORE = 45
 JOIN_LIMIT = 12
+# If the video that was asked for is not ready this long before the end, the next one
+# is played meanwhile.
+FILL_BEFORE = 22
 # Skipping a segment that ends this close to the end of the video ends it.
 END_MARGIN = 3
 # Seconds left of a song for its lyrics to matter less than having the next one.
@@ -343,7 +346,9 @@ class QueuePlayer:
         self._preload = None
         self._preload_failures = 0
         self._playing = None
-        # The next one, when it was asked for and is being mixed with this one.
+        # The one that was asked for, while it gets ready; and once it is being mixed
+        # with the one that plays.
+        self._wish = None
         self._hurried = None
         # The previous video, kept to go back to it at once.
         self._behind = None
@@ -468,7 +473,10 @@ class QueuePlayer:
 
     @property
     def _streams(self):
-        streams = (self._playing, self._preload, self._behind, self._swap)
+        streams = (
+            self._playing, self._preload, self._behind, self._swap, self._wish,
+            self._hurried,
+        )  # fmt: skip
         return [p for p in streams if p]
 
     def _keep(self, old):
@@ -492,10 +500,52 @@ class QueuePlayer:
         prepared.start()
         return prepared
 
+    def _prepare_entry(self, entry):
+        prepared = self._prepare(lambda: entry)
+        # Known before it starts.
+        prepared.entry = entry
+        return prepared
+
+    def _drop_wish(self):
+        wish, self._wish = self._wish, None
+        if wish:
+            wish.stop()
+
+    def _move_to(self, prepared):
+        """To one that was asked for."""
+        entry = prepared.entry
+        if not self.queue.jump(entry):
+            # It has been removed, but the device already had it.
+            self.queue.add([entry], following=True)
+            self.queue.jump(entry)
+        for name, near in (
+            ("_preload", self.queue.upcoming),
+            ("_behind", self.queue.preceding),
+        ):
+            kept = getattr(self, name)
+            if kept and (kept.entry is None or kept.entry is not near):
+                kept.stop()
+                setattr(self, name, None)
+        return prepared
+
     def _move(self, outcome):
         """The next (or previous) video, being prepared; None at the end."""
-        preload, self._preload = self._preload, None
         self._preload_failures = 0
+        if outcome == "next" and self._wish:
+            outcome = "wish"
+        coming = None
+        if outcome == "hurried":
+            coming, self._hurried = self._hurried, None
+        elif outcome == "wish":
+            coming, self._wish = self._wish, None
+        elif outcome in ("previous", "jump"):
+            self._drop_wish()
+        if self._hurried:
+            self._hurried.stop()
+            self._hurried = None
+        if coming:
+            return self._move_to(coming)
+        preload, self._preload = self._preload, None
         target, self._target = self._target, None
         if outcome == "jump":
             if target is self.queue.upcoming or not self.queue.jump(target):
@@ -543,8 +593,9 @@ class QueuePlayer:
 
     def _play(self, prepared, first):
         """Cast a video and follow it. Returns how it ended: "finished", "next",
-        "previous", "jump", "failed", "stopped" (don't go on) or "quick" (it didn't start:
-        better play its video while the lyrics are drawn)."""
+        "previous", "jump", "wish" or "hurried" (go to that one), "failed", "stopped"
+        (don't go on) or "quick" (it didn't start: better play its video while the
+        lyrics are drawn)."""
         entry = self.queue.current
         if not self._target:
             self._command = None
@@ -730,7 +781,7 @@ class QueuePlayer:
             )  # fmt: skip
 
         gone = 0
-        outcome = self._hurried = None
+        outcome = None
         try:
             while True:
                 self._wake.wait(POLL_INTERVAL)
@@ -753,7 +804,7 @@ class QueuePlayer:
                         resume_store.forget(key)
                         if self._superseded():
                             return "stopped"
-                        return (
+                        return self._after(
                             "finished" if status.idle_reason == "FINISHED" else "failed"
                         )
                     save()
@@ -781,25 +832,28 @@ class QueuePlayer:
                 ):
                     self._seek(0)
                     position, seeked_at = 0, now
-                elif command and self._hurry(command):
-                    click.echo("Mixing into the next one...")
                 elif command:
-                    resume_store.forget(key)
-                    return command
+                    where = self._ask(command)
+                    if where:
+                        resume_store.forget(key)
+                        return where
                 elif self._hurried and not self.cst.has(self._hurried):
                     # It could not be mixed.
                     resume_store.forget(key)
-                    return "next"
+                    return "hurried"
+                if self._grant():
+                    resume_store.forget(key)
+                    return "wish"
                 if state == "PLAYING":
                     self._played += now - last_check
                     if duration and position > duration + OVERDUE:
                         resume_store.forget(key)
-                        return "finished"
+                        return self._after("finished")
                     if self._skipper and now - seeked_at > 1:
                         seg = self._check_segments(position)
                         if seg and self._ends_video(seg):
                             resume_store.forget(key)
-                            return "finished"
+                            return self._after("finished")
                         if seg:
                             self._seek(seg.end)
                             position, seeked_at = seg.end, now
@@ -823,33 +877,100 @@ class QueuePlayer:
             save()
             raise
         finally:
-            self._hurried = None
             if outcome != "swap":
                 self._drop_swap()
 
-    def _hurry(self, command):
-        """Mix the next video with this one, instead of loading it, which takes the
-        device some 5 seconds. Asking again while it waits loads it."""
-        near, target = self._preload, self._target
-        if self._hurried or not near or command == "previous":
-            return False
-        if command == "jump" and target is not self.queue.upcoming:
-            return False
-        if not near.ready.is_set() or near.error or not near.complete:
-            return False
-        if not self._can_join(near) or not self.queue.give(near.entry):
-            return False
-        if not self.cst.hurry(near):
-            return False
+    def _after(self, outcome):
+        """Where to go when the video ends by itself."""
+        if self._hurried:
+            return "hurried"
+        if self._wish and not (self._preload and self.cst.has(self._preload)):
+            return "wish"
+        return outcome
+
+    def _ask(self, command):
+        """Get the video that was asked for ready while this one goes on, to mix them
+        then: loading it takes the device some 5 seconds. Asking again meanwhile loads
+        it. Returns where to go now, if anywhere."""
+        if command == "previous":
+            return command
+        if command == "next":
+            waiting = self._wish or self._hurried
+            entry = waiting.entry if waiting else self.queue.upcoming
+        else:
+            entry = self._target
+        for name in "wish", "hurried":
+            waiting = getattr(self, "_" + name)
+            if waiting and waiting.entry is entry:
+                self._target = None
+                return name
+        if not entry or entry is self.queue.current or not self.cst.can_change:
+            return command
         self._target = None
-        self._drop_swap()
-        self._hurried = near
-        return True
+        self._drop_wish()
+        for name in "_preload", "_behind":
+            near = getattr(self, name)
+            if near and near.entry is entry:
+                self._wish = near
+                setattr(self, name, None)
+                break
+        else:
+            self._wish = self._prepare_entry(entry)
+        if self._swap and not self.cst.has(self._swap):
+            self._drop_swap()
+        if not self._wish.complete:
+            click.echo('Getting "{}" ready...'.format(entry.title or entry.video_id))
+        return None
+
+    def _grant(self):
+        """Mix the one that was asked for with this one, once it is ready. Returns
+        whether it has to be loaded instead."""
+        wish = self._wish
+        if not wish or self._hurried:
+            return False
+        if self.queue.find(wish.entry.key) is None:
+            self._drop_wish()
+            return False
+        if not wish.ready.is_set():
+            return False
+        if wish.error:
+            following = wish.entry is self.queue.upcoming
+            echo_warning(
+                "Could not play {}: {}".format(
+                    wish.entry.title or wish.entry.video_id, wish.error
+                )
+            )
+            self._drop_wish()
+            self._preload_failures += 1
+            if following and self._preload_failures < MAX_FAILURES:
+                self.queue.drop(wish.entry)
+                self.request("next")
+            return False
+        if not wish.complete:
+            return False
+        if not self._can_join(wish):
+            return True
+        if self.cst.hurry(wish):
+            self._mixing_wish()
+        return False
+
+    def _mixing_wish(self):
+        self._hurried, self._wish = self._wish, None
+        self.queue.give(self._hurried.entry)
+        if self._swap and not self.cst.has(self._swap):
+            self._drop_swap()
+        click.echo("Mixing into the next one...")
 
     @property
     def mixing(self):
-        """Whether the next one is about to be heard, because it was asked for."""
+        """Whether one that was asked for is about to be heard."""
         return self._hurried is not None
+
+    @property
+    def coming(self):
+        """The one that was asked for, until it is heard, or None."""
+        prepared = self._wish or self._hurried
+        return prepared.entry if prepared else None
 
     def _save_queue(self):
         version, entries = self.queue.version, list(self.queue.entries)
@@ -870,7 +991,7 @@ class QueuePlayer:
         self._outdated = None
         self._mode = mode
         # The videos next to this one are prepared again if it affects them.
-        for name in ("_preload", "_behind"):
+        for name in ("_preload", "_behind", "_wish"):
             near = getattr(self, name)
             if near and not (
                 near.ready.is_set() and near.wants_full_screen(mode) == near.full_screen
@@ -880,7 +1001,8 @@ class QueuePlayer:
                     self._outdated = near
                     continue
                 near.stop()
-                setattr(self, name, None)
+                again = name == "_wish"
+                setattr(self, name, self._prepare_entry(near.entry) if again else None)
         if self._swap and self.cst.has(self._swap):
             self._outdated = self._swap
             return
@@ -939,12 +1061,17 @@ class QueuePlayer:
         remaining = self.cst.remaining
         if remaining is None or remaining > JOIN_BEFORE:
             return
-        near = self._preload
-        if near and near.ready.is_set() and not near.error and near.complete:
-            if self._can_join(near) and self.queue.give(near.entry):
-                self.cst.join(near)
-                return
-        if remaining < JOIN_LIMIT or not self.queue.has_next:
+        wish, near = self._wish, self._preload
+        if wish and wish.ready.is_set() and not wish.error and self._can_join(wish):
+            self.cst.join(wish)
+            self._mixing_wish()
+            return
+        if near and not (wish and remaining > FILL_BEFORE):
+            if near.ready.is_set() and not near.error and near.complete:
+                if self._can_join(near) and self.queue.give(near.entry):
+                    self.cst.join(near)
+                    return
+        if remaining < JOIN_LIMIT or not (wish or self.queue.has_next):
             self.cst.finish()
 
     def _swap_ready(self, prepared):
@@ -1021,6 +1148,9 @@ class QueuePlayer:
                 if self._preload.entry and self._preload_failures < MAX_FAILURES:
                     self.queue.drop(self._preload.entry)
                     self._preload = None
+            return
+        if self._wish:
+            # What comes next depends on it.
             return
         if self._swap and not self._swap.ready.is_set() and remaining > SWAP_FIRST:
             # One thing at a time: the lyrics of this one are being drawn.

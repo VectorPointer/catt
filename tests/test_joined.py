@@ -241,6 +241,21 @@ class TestJoined(Base):
         self.device.state = "PAUSED"
         self.assertFalse(self.cast.hurry(self.b))
 
+    def test_hurry_instead_of_the_next_one(self):
+        c = stream(self.folder, "c", [5] * 6)
+        self.cast.load(self.a, 20, join=True)
+        self.join(self.b)
+        self.at(22)
+        self.assertTrue(self.cast.hurry(c))
+        self.wait(lambda: not self.cast._hurrying)
+        self.assertFalse(self.cast.has(self.b))
+        self.assertEqual([p.prepared for p in self.cast._parts], [self.a, c])
+        self.assertLess(self.cast._parts[1].start, 45)
+        # Too late for another.
+        self.at(self.cast._parts[1].start - 8)
+        self.assertFalse(self.cast.hurry(self.b))
+        self.assertTrue(self.cast.has(c))
+
     def test_a_failed_hurry_changes_nothing(self):
         self.cast.load(self.a, 0, join=True)
         before = [item.url for item in self.cast._items + self.cast._plan]
@@ -387,7 +402,7 @@ class TestJoined(Base):
 
 
 class TestQueue(Base):
-    def player(self, parts):
+    def player(self, parts, slow=()):
         folder = self.folder
 
         class Streamed(FakePrepared):
@@ -399,6 +414,14 @@ class TestQueue(Base):
                     self.hq.succeeded, self.hq.description = True, "HD"
                     self.hq.wait_until_remuxed = lambda timeout: True
                     self.stream.local_ip = "127.0.0.1"
+                    self.stream.duration = 5 * parts
+                    if self.entry.video_id in slow:
+                        self.ready.clear()
+                        threading.Thread(target=self.wait, daemon=True).start()
+
+            def wait(self):
+                slow[self.entry.video_id].wait(5)
+                self.ready.set()
 
         store = mock.Mock()
         store.get_position.return_value = None
@@ -440,6 +463,78 @@ class TestQueue(Base):
         self.device.state, self.device.reason = "IDLE", "CANCELLED"
         thread.join(5)
         self.assertFalse(thread.is_alive())
+
+    def test_choosing_another(self):
+        ready = threading.Event()
+        player, thread, titles = self.player(12, slow={C: ready})
+        self.wait(lambda: titles == [A] and player._preload)
+        a, b, c = player.queue.entries
+        self.wait(lambda: player._preload.ready.is_set())
+        player.jump(c)
+        # It goes on as it was while the other gets ready.
+        self.wait(lambda: player.coming is c)
+        time.sleep(0.1)
+        self.assertFalse(player.mixing)
+        self.assertEqual((player.playing.entry, titles), (a, [A]))
+        ready.set()
+        self.wait(lambda: player.mixing and not player.cst._hurrying)
+        # Another, too late to replace it: it goes after it.
+        player.jump(b)
+        self.wait(lambda: player.coming is b)
+        self.device.now = player.cst._parts[1].start + 0.1
+        self.wait(lambda: titles == [A, C])
+        self.assertIs(player.queue.current, c)
+        self.wait(lambda: player.mixing and not player.cst._hurrying)
+        self.device.now = player.cst._parts[2].start + 0.1
+        self.wait(lambda: titles == [A, C, B])
+        self.assertIs(player.queue.current, b)
+        self.assertIsNone(player.coming)
+        self.assertEqual((len(self.device.loaded), self.device.seeks), (1, []))
+        # Twice: at once.
+        player.jump(a)
+        self.wait(lambda: player.coming is a)
+        player.jump(a)
+        self.wait(lambda: titles == [A, C, B, A])
+        self.assertEqual(len(self.device.loaded) + len(self.device.seeks), 2)
+        self.device.state, self.device.reason = "IDLE", "CANCELLED"
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+
+    def test_choosing_one_that_is_not_ready_in_time(self):
+        ready = threading.Event()
+        player, thread, titles = self.player(12, slow={C: ready})
+        self.wait(lambda: titles == [A] and player._preload)
+        c = player.queue.entries[2]
+        self.wait(lambda: player._preload.ready.is_set())
+        self.device.now = 25
+        player.jump(c)
+        self.wait(lambda: player.coming is c)
+        # The next one fills in.
+        self.device.now = 41
+        self.wait(lambda: len(player.cst._parts) == 2)
+        self.device.now = player.cst._parts[1].start + 0.1
+        self.wait(lambda: titles == [A, B])
+        self.assertIs(player.coming, c)
+        ready.set()
+        self.wait(lambda: player.mixing and not player.cst._hurrying)
+        self.device.now = player.cst._parts[2].start + 0.1
+        self.wait(lambda: titles == [A, B, C])
+        self.assertEqual((len(self.device.loaded), self.device.seeks), (1, []))
+        self.device.state, self.device.reason = "IDLE", "CANCELLED"
+        thread.join(5)
+
+    def test_choosing_one_that_fails(self):
+        player, thread, titles = self.player(12)
+        self.wait(lambda: titles == [A] and player._preload)
+        a, b, c = player.queue.entries
+        self.wait(lambda: player._preload.ready.is_set())
+        with mock.patch.object(FakePrepared, "broken", (C,)):
+            player.jump(c)
+            self.wait(lambda: player._preload_failures)
+        self.wait(lambda: player.coming is None)
+        self.assertEqual((player.playing.entry, titles), (a, [A]))
+        self.device.state, self.device.reason = "IDLE", "CANCELLED"
+        thread.join(5)
 
     def test_joins_the_queue(self):
         player, thread, titles = self.player(2)

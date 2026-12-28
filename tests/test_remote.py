@@ -31,7 +31,7 @@ class FakePlayer:
         self.playing = SimpleNamespace(lyrics_kind="none")
         self.subtitles = [{"id": 1, "name": "English"}, {"id": 7, "name": "x"}], 1, 7
         self.show_subtitle = mock.Mock(return_value=True)
-        self.mixing = False
+        self.mixing, self.coming = False, None
         self.cst = mock.Mock(cc_name="TV", info={"volume_level": 0.4})
         self.cst.media_status = SimpleNamespace(
             player_state="PLAYING", adjusted_current_time=3.5, duration=10

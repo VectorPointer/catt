@@ -152,7 +152,7 @@ details.card .chips { margin-top: 10px; }
       <button class="icon" id="toggle"><svg><use id="toggle-icon" href="#i-pause"/></svg></button>
       <button class="icon" id="next" data-label="next"><svg><use href="#i-next"/></svg></button>
     </div>
-    <div class="mixing dim" id="mixing" data-text="mixing" hidden></div>
+    <div class="mixing dim" id="mixing" hidden></div>
     <div class="volume"><svg><use href="#i-volume"/></svg><input type="range" id="volume" min="0" max="100" step="1" value="0" data-label="volume"></div>
     <div class="lyrics chips" id="lyrics"><span class="dim" data-text="lyrics"></span></div>
     <div class="note dim" id="no-lyrics" hidden></div>
@@ -220,7 +220,7 @@ details.card .chips { margin-top: 10px; }
 const TEXTS = {
   en: {
     position: "Position", previous: "Previous", next: "Next", play: "Play", pause: "Pause", volume: "Volume",
-    lyrics: "Lyrics", mode_auto: "Video", mixing: "Mixing into the next one… Press again to jump now.", subtitles: "Subtitles", none: "Off", mode_karaoke: "Karaoke",
+    lyrics: "Lyrics", mode_auto: "Video", mixing: t => "Mixing into “" + t + "”… Press again to jump now.", getting: t => "Getting “" + t + "” ready… Press again to jump now.", subtitles: "Subtitles", none: "Off", mode_karaoke: "Karaoke",
     queue: "Up next", add: "Add", cancel: "Close", search: "Search", shuffle: "Shuffle", clear: "Clear",
     sure: "Clear?", nothing_next: "Nothing else in the queue. Add something from the other tab.",
     count: n => n === 1 ? "1 video" : n + " videos", earlier: n => "Played (" + n + ")",
@@ -249,7 +249,7 @@ const TEXTS = {
   },
   es: {
     position: "Posición", previous: "Anterior", next: "Siguiente", play: "Reproducir", pause: "Pausar", volume: "Volumen",
-    lyrics: "Letra", mode_auto: "Vídeo", mixing: "Mezclando con la siguiente… Pulsa otra vez para saltar ya.", subtitles: "Subtítulos", none: "No", mode_karaoke: "Karaoke",
+    lyrics: "Letra", mode_auto: "Vídeo", mixing: t => "Mezclando con «" + t + "»… Pulsa otra vez para saltar ya.", getting: t => "Preparando «" + t + "»… Pulsa otra vez para saltar ya.", subtitles: "Subtítulos", none: "No", mode_karaoke: "Karaoke",
     queue: "A continuación", add: "Añadir", cancel: "Cerrar", search: "Buscar", shuffle: "Mezclar", clear: "Vaciar",
     sure: "¿Vaciar?", nothing_next: "No hay nada más en la cola. Añade algo desde la otra pestaña.",
     count: n => n === 1 ? "1 vídeo" : n + " vídeos", earlier: n => "Anteriores (" + n + ")",
@@ -439,7 +439,8 @@ function draw() {
   $("toggle-icon").setAttribute("href", state.paused ? "#i-play" : "#i-pause");
   $("toggle").setAttribute("aria-label", state.paused ? T.play : T.pause);
   $("toggle").disabled = $("seek").disabled = state.loading;
-  $("mixing").hidden = !state.mixing;
+  $("mixing").hidden = !state.coming;
+  if (state.coming) $("mixing").textContent = (state.mixing ? T.mixing : T.getting)(state.coming);
   $("previous").disabled = !queue.length || queue[0].key === current;
   if (state.volume !== null && performance.now() > held.volume) setRange($("volume"), Math.round(state.volume * 100));
   for (const b of $("lyrics").querySelectorAll("button")) {

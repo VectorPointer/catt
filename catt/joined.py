@@ -1013,10 +1013,23 @@ class JoinedCast:
         self._parts.append(_Part(track, start, origin))
         track.add_to(self._plan, first, track.tail, new=True)
 
+    @property
+    def can_change(self):
+        """Whether what follows in the stream may still be another thing."""
+        with self._lock:
+            status = self._cst.media_status
+            return (
+                bool(self._url)
+                and not self._ended
+                and status.content_id == self._url
+                and status.player_state in ("PLAYING", "BUFFERING")
+            )
+
     def hurry(self, prepared):
-        """Go on with the next video as soon as possible without a gap: from the first
+        """Go on with another video as soon as possible without a gap: from the first
         moment that the device hasn't downloaded yet (in the background; see `has`).
-        Returns False if it can't be done, and True too if it was about to come."""
+        It replaces the one that was going to be next, if any. Returns False if it
+        can't be done (now), and True too if it was about to come."""
         with self._lock:
             if not self._url or self._ended or self._hurrying:
                 return False
@@ -1028,7 +1041,10 @@ class JoinedCast:
             now = self._time(status)
             part = self._parts[self._current]
             following = self._parts[self._current + 1 :]
-            if following and following[0].prepared is not prepared:
+            if following and following[0].replaces:
+                return False
+            about_to_come = bool(following) and following[0].prepared is prepared
+            if part.prepared is prepared:
                 return False
             # Until it asks again, it goes on with what it knows.
             waited = time.monotonic() - self._server.on_request.polled
@@ -1048,7 +1064,7 @@ class JoinedCast:
                     break
                 moment += item.duration
             if not found or found[1] < 1:
-                return bool(following)
+                return about_to_come
             index, cut, moment = found
             before = items, self._parts, self._closing
             self._items, self._plan = items[:index], []

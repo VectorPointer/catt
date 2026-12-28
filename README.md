@@ -92,10 +92,11 @@ the next one, sound and picture, leaving out the silence around them. This means
 - "Next" doesn't cut the song either: with `--crossfade`, it goes on for some 15 to 20
   seconds, which is what the device already has plus the time to prepare the mix, and
   is mixed into the next one. "Next" again, meanwhile, jumps at once (a few seconds of
-  loading).
+  loading). So does choosing any video of the queue in the remote, plus the time that
+  it takes to download it.
 - The device is only given some 25 seconds in advance. Jumping further ahead, or
-  choosing another video, loads it, which takes a few seconds. So do videos over 20
-  minutes.
+  going back to the previous video, loads it, which takes a few seconds. So do videos
+  over 20 minutes.
 
 ### Remote for the phone (`--remote`, `catt remote`)
 

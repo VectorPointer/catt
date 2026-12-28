@@ -228,6 +228,7 @@ class Remote:
         version = self._versions.format(queue.version)
         info = self._cst.info
         current = queue.current
+        coming = self._player.coming
         tracks, shown, lyrics = self._player.subtitles
         result = {
             "device": self._cst.cc_name,
@@ -238,6 +239,8 @@ class Remote:
             "duration": (status and status.duration) or current.duration,
             "volume": info.get("volume_level"),
             "mixing": self._player.mixing,
+            # The one that was asked for, until it is heard.
+            "coming": coming and (coming.title or coming.video_id),
             "lyrics": captions.get_mode(),
             # Of the current one: synced, plain, none, failed or None (not a song).
             "lyrics_found": playing and playing.lyrics_kind,
