@@ -306,6 +306,8 @@ def to_vtt(lyrics):
 
 WIDTH, HEIGHT, FPS = 1920, 1080, 20
 RENDERERS = 4
+# It is encoded with this height: on a TV the text looks the same, in half the time.
+ENCODED_HEIGHT = 720
 FONT = "Noto Sans"
 SIZE, ROW, GAP = 78, 82, 34
 LEFT, COVER, COVER_TOP = 130, 600, 170
@@ -656,13 +658,14 @@ class LyricsStream(HQStream):
                 "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-i", background, "-filter_complex",
                 # The picture is decoded only once.
-                "format=yuv420p,loop=loop=-1:size=1,setpts=(N+{start})/{fps}/TB,"
+                "scale=-2:{height},format=yuv420p,"
+                "loop=loop=-1:size=1,setpts=(N+{start})/{fps}/TB,"
                 "ass='{text}',setpts=N/{fps}/TB,fps={fps}".format(
-                    start=start, fps=FPS, text=text
+                    start=start, fps=FPS, text=text, height=ENCODED_HEIGHT
                 ),
                 "-frames:v", str(min(size, frames - start)),
                 "-c:v", "libx264", "-preset", "superfast", "-tune", "animation",
-                "-crf", "21", "-maxrate", "5M", "-bufsize", "10M", "-bf", "0",
+                "-crf", "20", "-maxrate", "5M", "-bufsize", "10M", "-bf", "0",
                 "-profile:v", "high", "-level:v", "4.1", "-threads", "2",
                 "-g", str(gop), "-sc_threshold", "0",
                 os.path.join(self._dir, names[-1]),

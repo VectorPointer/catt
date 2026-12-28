@@ -50,6 +50,8 @@ SEEK_TIMEOUT = 5
 # How much of the stream the device is given in advance. It downloads some 10 seconds
 # ahead, and looks for news every few seconds.
 AHEAD = 24
+# The same, while something is about to change: what it has can't be changed.
+AHEAD_OF_CHANGE = 18
 # It can't jump to the very end of what it has been given.
 SEEK_EDGE = 10
 PUMP_INTERVAL = 0.5
@@ -551,6 +553,8 @@ class JoinedCast:
         self._loads = 0
         self._mixes = 0
         self._subtitles = _Subtitles()
+        # Whether another version of the video is being prepared.
+        self.expects_change = False
         self._forget()
 
     def __getattr__(self, name):
@@ -879,7 +883,8 @@ class JoinedCast:
                     continue
                 status = self._cst.media_status
                 if status.content_id == self._url and status.player_state in BUSY:
-                    self._publish(self._time(status) + AHEAD)
+                    ahead = AHEAD_OF_CHANGE if self.expects_change else AHEAD
+                    self._publish(self._time(status) + ahead)
 
     def _start(self, work, *args):
         threading.Thread(target=work, args=(self._url, *args), daemon=True).start()

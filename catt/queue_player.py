@@ -637,6 +637,7 @@ class QueuePlayer:
             while True:
                 self._wake.wait(POLL_INTERVAL)
                 self._wake.clear()
+                self.cst.expects_change = self._swap is not None
                 now = time.monotonic()
                 if self._swap and self.cst.reached(self._swap):
                     self._swap_position = position
