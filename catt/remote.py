@@ -206,7 +206,8 @@ def _describe(entry):
 
 
 class Remote:
-    """What the page can see and do. Each method `do_x` is an action."""
+    """What the page can see and do. Each method `do_x` is an action, whose data says
+    if a `guest` asks for it: somebody who comes through a tunnel."""
 
     def __init__(self, player, browser=None):
         self._player = player
@@ -341,6 +342,8 @@ class Remote:
                     channel=str(data.get("channel") or "")[:200] or None,
                 )
             ]  # fmt: skip
+        for entry in entries:
+            entry.guest = data["guest"]
         return {"added": self._add(entries, data.get("where"))}
 
     def _add(self, entries, where):
@@ -372,7 +375,7 @@ class Remote:
             self._import = {"done": 0, "total": len(lines), "missing": []}
         threading.Thread(
             target=self._run_import,
-            args=(number, lines, data.get("where") == "replace"),
+            args=(number, lines, data.get("where") == "replace", data["guest"]),
             daemon=True,
         ).start()
 
@@ -384,13 +387,15 @@ class Remote:
             self._import_id += 1
             self._import = None
 
-    def _run_import(self, number, lines, replace):
+    def _run_import(self, number, lines, replace, guest):
         missing = []
         for done, line in enumerate(lines, 1):
             try:
                 entries = search(line, 1)
             except RemoteError:
                 entries = []
+            for entry in entries:
+                entry.guest = guest
             with self._lock:
                 if self._import_id != number:
                     return
@@ -495,7 +500,9 @@ class _Handler(BaseHTTPRequestHandler):
             data = json.loads(body or b"{}", parse_constant=_no_constants)
             if not isinstance(data, dict):
                 raise ValueError("not an object")
-            return action(data) or {}
+            # Both tunnels add it; browsers in the network don't.
+            guest = "X-Forwarded-For" in self.headers
+            return action({**data, "guest": guest}) or {}
 
         self._answer(run)
 

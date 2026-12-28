@@ -80,19 +80,22 @@ class Entry:
     _keys = itertools.count(1)
 
     def __init__(self, video_id, title=None, duration=None, playlist_id=None, url=None,
-                 channel=None):  # fmt: skip
+                 channel=None, guest=False):  # fmt: skip
         # The same video may be several times in a queue.
         self.key = next(self._keys)
         self.video_id = video_id
         self.title = title
         self.duration = duration
         self.channel = channel
+        # Added through a tunnel, maybe by somebody else (or recommended because of
+        # that): it isn't marked as watched.
+        self.guest = guest
         # Where it comes from, so `catt resume` can go on with the rest.
         self.playlist_id = playlist_id
         self.url = url or "https://www.youtube.com/watch?v={}".format(video_id)
 
     def to_dict(self):
-        fields = ("video_id", "title", "duration", "playlist_id", "channel")
+        fields = ("video_id", "title", "duration", "playlist_id", "channel", "guest")
         return {name: getattr(self, name) for name in fields}
 
     @property
@@ -234,8 +237,10 @@ class PlayQueue:
             if self.index + 1 >= len(self.entries) and self._more:
                 known = {e.video_id for e in self.entries}
                 new = []
-                for entry in self._more(self.entries[-1]):
+                last = self.entries[-1]
+                for entry in self._more(last):
                     if entry.video_id not in known:
+                        entry.guest = last.guest
                         known.add(entry.video_id)
                         new.append(entry)
                 if new:

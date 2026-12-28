@@ -447,8 +447,11 @@ class TestQueue(Base):
         self.wait(lambda: titles == [A] and player._preload)
         self.wait(lambda: player._preload.ready.is_set())
         player.request("next")
-        self.wait(lambda: player.mixing and not player.cst._hurrying)
+        self.wait(lambda: player.mixing and len(player.cst._parts) > 1)
         self.assertEqual((titles, len(self.device.loaded)), ([A], 1))
+        # It isn't prepared again.
+        time.sleep(0.1)
+        self.assertIsNone(player._preload)
         self.device.now = player.cst._parts[1].start + 0.1
         self.wait(lambda: titles == [A, B] and player._preload)
         self.assertFalse(player.mixing)
@@ -477,14 +480,14 @@ class TestQueue(Base):
         self.assertFalse(player.mixing)
         self.assertEqual((player.playing.entry, titles), (a, [A]))
         ready.set()
-        self.wait(lambda: player.mixing and not player.cst._hurrying)
+        self.wait(lambda: player.mixing and len(player.cst._parts) > 1)
         # Another, too late to replace it: it goes after it.
         player.jump(b)
         self.wait(lambda: player.coming is b)
         self.device.now = player.cst._parts[1].start + 0.1
         self.wait(lambda: titles == [A, C])
         self.assertIs(player.queue.current, c)
-        self.wait(lambda: player.mixing and not player.cst._hurrying)
+        self.wait(lambda: player.mixing and len(player.cst._parts) > 2)
         self.device.now = player.cst._parts[2].start + 0.1
         self.wait(lambda: titles == [A, C, B])
         self.assertIs(player.queue.current, b)
@@ -516,7 +519,7 @@ class TestQueue(Base):
         self.wait(lambda: titles == [A, B])
         self.assertIs(player.coming, c)
         ready.set()
-        self.wait(lambda: player.mixing and not player.cst._hurrying)
+        self.wait(lambda: player.mixing and len(player.cst._parts) > 2)
         self.device.now = player.cst._parts[2].start + 0.1
         self.wait(lambda: titles == [A, B, C])
         self.assertEqual((len(self.device.loaded), self.device.seeks), (1, []))

@@ -74,9 +74,9 @@ class TestRemote(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.01)
 
-    def ask(self, path, data=None, key=None, body=None):
+    def ask(self, path, data=None, key=None, body=None, **more):
         url = "https://127.0.0.1:{}{}".format(self.port, path)
-        headers = {"X-Catt-Key": self.key if key is None else key}
+        headers = {"X-Catt-Key": self.key if key is None else key, **more}
         if data is None and body is None:
             return requests.get(url, headers=headers, timeout=5, verify=self.ca)
         body = json.dumps(data) if body is None else body
@@ -109,6 +109,20 @@ class TestRemote(unittest.TestCase):
         # At once, also for the catt that is already running.
         self.assertEqual(self.ask("/api/state").status_code, 403)
         self.assertEqual(self.ask("/api/state", key=new).status_code, 200)
+
+    def test_through_a_tunnel(self):
+        tunnel = {"X-Forwarded-For": "1.2.3.4"}
+        # It doesn't matter what they say.
+        self.ask("/api/add", {"id": "g" * 11, "guest": False}, **tunnel)
+        self.do("add", id="h" * 11, guest=True)
+        with mock.patch("catt.remote.search", lambda *_: entries("i" * 11)):
+            self.ask("/api/import", {"lines": ["x"]}, **tunnel)
+            self.wait(lambda: len(self.queue.entries) == 7)
+        self.assertEqual(
+            [e.guest for e in self.queue.entries], [False] * 4 + [True, False, True]
+        )
+        # Also after `catt resume`.
+        self.assertTrue(Entry(**self.queue.entries[4].to_dict()).guest)
 
     def test_state(self):
         state = self.ask("/api/state").json()

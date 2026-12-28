@@ -935,7 +935,7 @@ def _cast_queue(
 
     def on_playing(stream):
         _RUN["playing"] = True
-        if mark_watched:
+        if mark_watched and not queue.current.guest:
             _mark_watched(stream, mark_watched, background=True)
 
     player = QueuePlayer(

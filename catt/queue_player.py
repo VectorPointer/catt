@@ -1149,7 +1149,7 @@ class QueuePlayer:
                     self.queue.drop(self._preload.entry)
                     self._preload = None
             return
-        if self._wish:
+        if self._wish or self._hurried:
             # What comes next depends on it.
             return
         if self._swap and not self._swap.ready.is_set() and remaining > SWAP_FIRST:

@@ -144,6 +144,10 @@ a free account, but nothing in the phone. Set it up once, and use plain `--remot
 `catt remote` finds it and prints its address. `tailscale funnel --https=443 off`
 removes it.
 
+With `--mark-watched`, what is added through a tunnel, and what is recommended after it,
+is not marked as watched: it may be somebody else's. What is added from the local
+network is.
+
 What the device already has can't be changed, so the next song may be settled some
 time before it starts.
 

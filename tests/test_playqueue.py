@@ -80,6 +80,13 @@ class TestQueue(unittest.TestCase):
         self.assertFalse(queue.advance())
         self.assertFalse(queue.has_next)
 
+    def test_autoplay_after_a_guest(self):
+        for guest in False, True:
+            last = Entry(A, guest=guest)
+            queue = PlayQueue([last], more=lambda _: entries(B, C))
+            queue.peek()
+            self.assertEqual([e.guest for e in queue.entries], [guest] * 3)
+
     def test_drop(self):
         queue = PlayQueue(entries(A, B, C))
         queue.drop(queue.peek())
