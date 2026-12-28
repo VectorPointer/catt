@@ -9,12 +9,14 @@ are shown in one of two ways:
 """
 
 import colorsys
+import json
 import math
 import os
 import re
 import subprocess
 import time
 import unicodedata
+from pathlib import Path
 
 import requests
 
@@ -27,6 +29,16 @@ API_URL = "https://lrclib.net/api/search"
 TIMEOUT = 8
 ATTEMPTS = 3
 MAX_WAIT = 5
+# To fit the lyrics in a video of another length: seconds that a sung word takes, how
+# much the lines may differ, and how many must agree.
+WORD_TIME = 0.35
+OFFSET_SPREAD = 1.5
+MIN_LINES = 6
+MIN_AGREEMENT = 0.4
+MAX_RIVAL = 0.7
+# What is heard isn't exact enough to correct less than this.
+MIN_OFFSET = 2.5
+MAX_CACHED = 500
 # Lyrics are timed for one recording: another one is out of sync, or worse.
 MAX_DURATION_DIFF = 3
 # Longer than this it is a full album, a concert or a mix.
@@ -169,6 +181,119 @@ def parse_lrc(text, duration):
     ]
 
 
+def _parse_captions(events):
+    return [
+        (
+            (event.get("tStartMs", 0) + part.get("tOffsetMs", 0)) / 1000
+            + k * WORD_TIME,
+            word,
+        )
+        for event in events
+        for part in event.get("segs") or ()
+        for k, word in enumerate(_norm(part.get("utf8")).split())
+    ]
+
+
+def _cache_path(info):
+    folder = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return folder / "catt" / "captions" / "{}.json".format(info["id"])
+
+
+def caption_words(info):
+    """What is sung in a video and when, as lists of (time, word): according to
+    YouTube's speech recognition, and to its subtitles."""
+    if not re.fullmatch(r"[\w-]{11}", info.get("id") or ""):
+        return []
+    path = _cache_path(info)
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        pass
+    automatic = info.get("automatic_captions") or {}
+    # The other automatic ones are translations.
+    urls = [automatic[n] for n in automatic if n.endswith("-orig")][:1]
+    subtitles = info.get("subtitles") or {}
+    urls += [subtitles[n] for n in subtitles if n != "live_chat"][:2]
+    heard = []
+    for formats in urls:
+        url = next((f["url"] for f in formats if f.get("ext") == "json3"), None)
+        if not url:
+            continue
+        try:
+            resp = requests.get(url, timeout=TIMEOUT)
+            resp.raise_for_status()
+            heard.append(_parse_captions(resp.json().get("events") or []))
+        except (requests.RequestException, ValueError):
+            # YouTube gives few of them in a short time: maybe the next time.
+            return [words for words in heard if words]
+    heard = [words for words in heard if words]
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(heard))
+        for old in sorted(path.parent.iterdir(), key=os.path.getmtime)[:-MAX_CACHED]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return heard
+
+
+def _agreement(votes):
+    """The offset with more lines for it: its votes, and how many lines they are."""
+    best, count, first = [], 0, 0
+    for last in range(len(votes)):
+        while votes[last][0] - votes[first][0] > OFFSET_SPREAD:
+            first += 1
+        lines = len({number for _, number, _ in votes[first : last + 1]})
+        if lines > count:
+            best, count = votes[first : last + 1], lines
+    return best, count
+
+
+def find_offset(lines, heard):
+    """How much later a video sings the lines than the recording they are timed for,
+    from the words heard in it. None if it isn't clear: they may be different."""
+    pairs = {}
+    for (at, word), (_, following) in zip(heard, heard[1:]):
+        pairs.setdefault((word, following), []).append(at)
+    votes, usable = [], 0
+    for number, (start, _, text, _) in enumerate(lines):
+        words = _norm(text).split()
+        usable += len(words) > 1
+        for k, pair in enumerate(zip(words, words[1:])):
+            for at in pairs.get(pair, ()):
+                votes.append((at - start - k * WORD_TIME, number, k))
+    votes.sort()
+    chosen, agree = _agreement(votes)
+    # Choruses also agree with each other, but less.
+    rivals = [v for v in votes if chosen and not (
+        chosen[0][0] - OFFSET_SPREAD < v[0] < chosen[-1][0] + OFFSET_SPREAD
+    )]  # fmt: skip
+    if agree < MIN_LINES or _agreement(rivals)[1] > agree * MAX_RIVAL:
+        return None
+    # Of the lyrics, or of what was heard: singing is often not understood.
+    explained = len({(number, k) for _, number, k in chosen}) / len(heard)
+    if agree < usable * MIN_AGREEMENT and explained < MIN_AGREEMENT:
+        return None
+    # The first words of the lines are the ones whose time is known.
+    exact = [offset for offset, _, k in chosen if k == 0]
+    exact = exact if len(exact) >= MIN_LINES else [offset for offset, _, _ in chosen]
+    return exact[len(exact) // 2]
+
+
+def _fit(result, heard, duration):
+    """Lines moved to when they are sung in this video: (lines, offset), or None."""
+    lines = parse_lrc(result["syncedLyrics"], result["duration"])
+    for words in heard:
+        offset = find_offset(lines, words)
+        if offset is not None:
+            moved = [
+                (max(0, start + offset), min(duration, end + offset), text, words)
+                for start, end, text, words in lines
+            ]
+            return [line for line in moved if line[1] > line[0]], offset
+    return None
+
+
 def _search(params):
     for attempt in range(ATTEMPTS):
         resp = requests.get(
@@ -188,13 +313,14 @@ def find(info, duration, cuts=()):
 
     `cuts` are the parts of the video without music, as (start, end): a music
     video with an intro is longer than the recording the lyrics are timed for, so
-    they are moved around those parts. Fails if the database can't be asked.
+    they are moved around those parts, or by what is heard in it. Fails if the
+    database can't be asked.
     """
     if not duration or duration > MAX_SONG:
         return None
     cuts = sorted(cuts)
     music = duration - sum(end - start for start, end in cuts)
-    plain = None
+    plain = heard = None
     searches = [{"track_name": t, "artist_name": a} for t, a in queries(info)[:3]]
     # At last, by any of the words: for titles written in another way.
     searches.append({"q": " ".join(_words(info))})
@@ -202,22 +328,36 @@ def find(info, duration, cuts=()):
         results = [
             r for r in _search(params) if r.get("duration") and _matches(r, info)
         ]
+        timed = [r for r in results if r.get("syncedLyrics")]
+        if timed and heard is None:
+            # A picture with the recording has nothing to correct.
+            cover = "Auto-generated by YouTube" in (info.get("description") or "")
+            heard = [] if cover else caption_words(info)
         for length, moved in ((duration, ()), (music, cuts)):
             near = sorted(
-                (
-                    r
-                    for r in results
-                    if abs(r["duration"] - length) <= MAX_DURATION_DIFF
-                ),
+                (r for r in timed if abs(r["duration"] - length) <= MAX_DURATION_DIFF),
                 key=lambda r: abs(r["duration"] - length),
             )
             for result in near:
-                lines = parse_lrc(result.get("syncedLyrics") or "", length)
+                lines = parse_lrc(result["syncedLyrics"], length)
                 if any(line[2] for line in lines):
+                    # The length may be the video's, and the times the album's.
+                    fitted = None if moved else _fit(result, heard, duration)
+                    if fitted and abs(fitted[1]) > MIN_OFFSET:
+                        lines = fitted[0]
                     return Lyrics(
                         _move(lines, moved), True,
                         result["trackName"], result["artistName"],
                     )  # fmt: skip
+        # Other cuts of the song, the nearest in length first.
+        lengths = {round(r["duration"]): r for r in timed}
+        for length in sorted(lengths, key=lambda length: abs(length - duration))[:3]:
+            result = lengths[length]
+            fitted = _fit(result, heard, duration)
+            if fitted:
+                return Lyrics(
+                    fitted[0], True, result["trackName"], result["artistName"]
+                )
         plain = plain or next((r for r in results if r.get("plainLyrics")), None)
     if plain:
         return Lyrics(

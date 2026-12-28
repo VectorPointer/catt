@@ -69,6 +69,29 @@ class TestFind(unittest.TestCase):
                 with self.assertRaises(lyrics.requests.HTTPError):
                     lyrics.find(INFO, INFO["duration"])
 
+    def test_fits_a_video_with_other_scenes(self):
+        texts = ["one two three", "four five", "six seven", "eight nine ten"]
+        texts += ["eleven twelve", "red green blue", "cat dog bird"]
+        lines = [(i * 5, i * 5 + 5, text, []) for i, text in enumerate(texts)]
+        heard = [
+            (start + 20 + k * 0.3, word)
+            for start, _, text, _ in lines
+            for k, word in enumerate(text.split())
+        ]
+        self.assertAlmostEqual(lyrics.find_offset(lines, heard), 20, delta=0.5)
+        other = [(time, word[::-1]) for time, word in heard]
+        self.assertIsNone(lyrics.find_offset(lines, other))
+        self.assertIsNone(lyrics.find_offset(lines, heard[:6]))
+
+        lrc = "\n".join(
+            "[00:{:05.2f}]{}".format(start, text) for start, _, text, _ in lines
+        )
+        info = {**INFO, "duration": 70}
+        with mock.patch.object(lyrics, "caption_words", return_value=[heard]):
+            found = self.find(result(syncedLyrics=lrc, duration=35), info=info)
+        self.assertEqual(found.kind, "synced")
+        self.assertAlmostEqual(found.lines[0][0], 20, delta=0.5)
+
     def test_synced(self):
         found = self.find(result(duration=90), result())
         self.assertEqual(found.kind, "synced")

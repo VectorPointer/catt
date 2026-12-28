@@ -143,6 +143,16 @@ class Captions:
             return False
         return True
 
+    @property
+    def info(self):
+        """What is published, or {}."""
+        return self._info or {}
+
+    def choose(self, track_id):
+        """Like `enable`, also if the video has just started."""
+        self._wanted = track_id
+        return self.enable(track_id)
+
     def settle(self, wanted):
         """Show just this track (None: none) at the start of a video: the device
         turns on one by itself, and may take a moment to do it."""

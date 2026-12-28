@@ -102,7 +102,7 @@ With `--remote`, catt serves a web page while it casts a YouTube playlist or vid
 at port 47800 of the computer. `catt remote` prints its link; open it on a phone in
 the same network to:
 
-- play, pause, seek, skip, and change the volume and how the lyrics are shown;
+- play, pause, seek, skip, and change the volume, the lyrics and the subtitles;
 - reorder, remove, shuffle and jump to what is next in the queue;
 - search YouTube, or paste the link of a video or playlist, and add it now, next or at
   the end;
@@ -143,6 +143,8 @@ line is exact; within the line, the words are coloured at an estimated pace unle
 the database has their times. Lyrics without times scroll slowly, full screen only.
 Lyrics are matched by length, and moved around the parts without music that
 SponsorBlock knows (`music_offtopic`), so they stay in time in music videos.
+If the video is another cut of the song, they are moved to when YouTube's captions of
+the video hear them; without captions that agree, they are shown without times.
 
 Drawing them takes some 10 seconds per song; in a playlist, it is done while the
 previous one plays.

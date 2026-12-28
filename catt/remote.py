@@ -218,6 +218,7 @@ class Remote:
         version = self._versions.format(queue.version)
         info = self._cst.info
         current = queue.current
+        tracks, shown, lyrics = self._player.subtitles
         result = {
             "device": self._cst.cc_name,
             "version": version,
@@ -229,6 +230,10 @@ class Remote:
             "lyrics": captions.get_mode(),
             # Of the current one: synced, plain, none, failed or None (not a song).
             "lyrics_found": playing and playing.lyrics_kind,
+            "subtitles": [
+                {**track, "lyrics": track["id"] == lyrics} for track in tracks
+            ],
+            "subtitle": shown,
             "import": self._import,
         }
         if version != known:
@@ -264,6 +269,15 @@ class Remote:
         if data["mode"] not in captions.MODES:
             raise ValueError("mode")
         captions.set_mode(data["mode"])
+
+    def do_subtitle(self, data):
+        track = data["id"]
+        if track is not None and track not in [
+            t["id"] for t in self._player.subtitles[0]
+        ]:
+            raise RemoteError("changed")
+        if not self._player.show_subtitle(track):
+            raise CattUserError("no answer")
 
     def do_jump(self, data):
         self._player.jump(self._entry(data["key"]))

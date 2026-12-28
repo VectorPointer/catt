@@ -57,6 +57,9 @@ input[type=range]::-moz-range-thumb { width: 18px; height: 18px; border: 0; bord
 .chip.on, .chip.main { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 a.chip { display: inline-flex; align-items: center; color: inherit; text-decoration: none; }
 .lyrics { margin-top: 6px; }
+.subtitles { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.subtitles span { font-size: 14px; }
+select { flex: 1; min-width: 0; height: 40px; border: 0; border-radius: 14px; padding: 0 12px; background: var(--raised); color: inherit; font: inherit; font-size: 14px; }
 .note { font-size: 13px; margin-top: 6px; }
 .lyrics span { font-size: 14px; margin-right: 2px; }
 
@@ -151,6 +154,7 @@ details.card .chips { margin-top: 10px; }
     <div class="volume"><svg><use href="#i-volume"/></svg><input type="range" id="volume" min="0" max="100" step="1" value="0" data-label="volume"></div>
     <div class="lyrics chips" id="lyrics"><span class="dim" data-text="lyrics"></span></div>
     <div class="note dim" id="no-lyrics" hidden></div>
+    <label class="subtitles" id="subtitles" hidden><span class="dim" data-text="subtitles"></span><select id="subtitle"></select></label>
   </header>
 
   <nav role="tablist">
@@ -213,7 +217,7 @@ details.card .chips { margin-top: 10px; }
 const TEXTS = {
   en: {
     position: "Position", previous: "Previous", next: "Next", play: "Play", pause: "Pause", volume: "Volume",
-    lyrics: "Lyrics", mode_auto: "Video", mode_under: "Subtitles", mode_karaoke: "Karaoke",
+    lyrics: "Lyrics", mode_auto: "Video", subtitles: "Subtitles", none: "Off", mode_karaoke: "Karaoke",
     queue: "Up next", add: "Add", cancel: "Close", search: "Search", shuffle: "Shuffle", clear: "Clear",
     sure: "Clear?", nothing_next: "Nothing else in the queue. Add something from the other tab.",
     count: n => n === 1 ? "1 video" : n + " videos", earlier: n => "Played (" + n + ")",
@@ -231,7 +235,7 @@ const TEXTS = {
     trust_help: "The connection is encrypted, but the browser doesn't know this computer. Download its certificate and install it from the phone's settings: search for \u201cCA certificate\u201d. It is only valid for this page.",
     lyrics_none: "No lyrics found for this song. The mode is kept for the others.",
     lyrics_failed: "The lyrics database didn't answer for this song.", lyrics_not_song: "This one is not a song.",
-    lyrics_plain: "These lyrics have no timing: they scroll slowly.",
+    lyrics_plain: "These lyrics have no timing: only for karaoke, where they scroll slowly.",
     off_title: "Nothing is being cast", off_text: "Cast something from the computer, on the same Wi-Fi. This page connects by itself.",
     key_title: "This link is not valid", key_text: "Scan the code that the computer shows again.", connecting: "Connecting…",
     e_unavailable: "Not available on YouTube", e_not_youtube: "Only YouTube links can be added",
@@ -241,7 +245,7 @@ const TEXTS = {
   },
   es: {
     position: "Posición", previous: "Anterior", next: "Siguiente", play: "Reproducir", pause: "Pausar", volume: "Volumen",
-    lyrics: "Letra", mode_auto: "Vídeo", mode_under: "Subtítulos", mode_karaoke: "Karaoke",
+    lyrics: "Letra", mode_auto: "Vídeo", subtitles: "Subtítulos", none: "No", mode_karaoke: "Karaoke",
     queue: "A continuación", add: "Añadir", cancel: "Cerrar", search: "Buscar", shuffle: "Mezclar", clear: "Vaciar",
     sure: "¿Vaciar?", nothing_next: "No hay nada más en la cola. Añade algo desde la otra pestaña.",
     count: n => n === 1 ? "1 vídeo" : n + " vídeos", earlier: n => "Anteriores (" + n + ")",
@@ -259,7 +263,7 @@ const TEXTS = {
     trust_help: "La conexión va cifrada, pero el navegador no conoce este PC. Descarga su certificado e instálalo desde los ajustes del móvil: busca «certificado de CA». Solo sirve para esta página.",
     lyrics_none: "No se ha encontrado letra para esta canción. El modo se mantiene para las demás.",
     lyrics_failed: "La base de datos de letras no ha respondido para esta canción.", lyrics_not_song: "Esto no es una canción.",
-    lyrics_plain: "Esta letra no tiene tiempos: se desplaza despacio.",
+    lyrics_plain: "Esta letra no tiene tiempos: solo sirve para el karaoke, donde se desplaza despacio.",
     off_title: "No se está emitiendo nada", off_text: "Emite algo desde el PC, en el mismo wifi. Esta página se conecta sola.",
     key_title: "Este enlace no vale", key_text: "Vuelve a escanear el código que muestra el PC.", connecting: "Conectando…",
     e_unavailable: "No está disponible en YouTube", e_not_youtube: "Solo se pueden añadir enlaces de YouTube",
@@ -399,7 +403,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 // --- the player ---
-const held = {seek: 0, volume: 0};  // until when what the user chose is shown
+const held = {seek: 0, volume: 0, subtitle: 0};  // until when what the user chose is shown
 function setRange(input, value) {
   input.value = value;
   input.style.setProperty("--at", (input.max > 0 ? 100 * input.value / input.max : 0) + "%");
@@ -431,15 +435,17 @@ function draw() {
   $("previous").disabled = !queue.length || queue[0].key === current;
   if (state.volume !== null && performance.now() > held.volume) setRange($("volume"), Math.round(state.volume * 100));
   for (const b of $("lyrics").querySelectorAll("button")) {
-    b.classList.toggle("on", b.dataset.mode === state.lyrics);
-    b.setAttribute("aria-pressed", b.dataset.mode === state.lyrics);
+    // "under": the video, with the lyrics as subtitles.
+    const on = b.dataset.mode === (state.lyrics === "under" ? "auto" : state.lyrics);
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-pressed", on);
   }
   // What this song can't have. The mode is kept for the others.
   const found = state.lyrics_found, none = found === null && !state.loading ? "not_song" : found;
   for (const b of $("lyrics").querySelectorAll("button")) {
-    b.disabled = ["none", "failed", "not_song"].includes(none) && ["under", "karaoke"].includes(b.dataset.mode)
-      || none === "plain" && b.dataset.mode === "under";
+    b.disabled = ["none", "failed", "not_song"].includes(none) && b.dataset.mode === "karaoke";
   }
+  drawSubtitles();
   $("no-lyrics").textContent = T["lyrics_" + none] || "";
   $("no-lyrics").hidden = !$("no-lyrics").textContent;
   const list = state.import;
@@ -453,6 +459,24 @@ function draw() {
   }
   drawPosition();
 }
+
+let subtitlesDrawn = "";
+function drawSubtitles() {
+  const select = $("subtitle"), tracks = state.subtitles;
+  $("subtitles").hidden = !tracks.length;
+  const key = JSON.stringify(tracks);
+  if (key !== subtitlesDrawn) {
+    subtitlesDrawn = key;
+    select.replaceChildren(new Option(T.none, ""), ...tracks.map(t => new Option(t.lyrics ? T.lyrics : t.name, t.id)));
+  }
+  if (performance.now() > held.subtitle && document.activeElement !== select) select.value = state.subtitle ?? "";
+}
+$("subtitle").onchange = () => {
+  const value = $("subtitle").value;
+  held.subtitle = performance.now() + 4000;
+  $("subtitle").blur();
+  act("subtitle", {id: value ? +value : null});
+};
 
 $("toggle").onclick = () => {
   state.position = +$("seek").value;
@@ -484,7 +508,7 @@ $("volume").oninput = () => {
   }, Math.max(0, 250 - (performance.now() - volumeSent)));
 };
 // auto: the video, or the lyrics if it is just a picture.
-for (const mode of ["auto", "under", "karaoke"]) {
+for (const mode of ["auto", "karaoke"]) {
   const b = make("button", "chip", T["mode_" + mode]);
   b.dataset.mode = mode;
   b.onclick = () => { state.lyrics = mode; draw(); act("lyrics", {mode}); };

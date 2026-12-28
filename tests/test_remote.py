@@ -26,6 +26,8 @@ class FakePlayer:
     def __init__(self, queue):
         self.queue, self.requests = queue, []
         self.playing = SimpleNamespace(lyrics_kind="none")
+        self.subtitles = [{"id": 1, "name": "English"}, {"id": 7, "name": "x"}], 1, 7
+        self.show_subtitle = mock.Mock(return_value=True)
         self.cst = mock.Mock(cc_name="TV", info={"volume_level": 0.4})
         self.cst.media_status = SimpleNamespace(
             player_state="PLAYING", adjusted_current_time=3.5, duration=10
@@ -176,6 +178,17 @@ class TestRemote(unittest.TestCase):
         self.player.cst.volume.assert_called_once_with(1.0)
         self.player.cst.pause.side_effect = RuntimeError
         self.assertEqual(self.ask("/api/toggle", {}).json(), {"error": "device"})
+
+    def test_subtitles(self):
+        state = self.ask("/api/state").json()
+        self.assertEqual([t["lyrics"] for t in state["subtitles"]], [False, True])
+        self.assertEqual(state["subtitle"], 1)
+        self.do("subtitle", id=7)
+        self.do("subtitle", id=None)
+        self.assertEqual(
+            self.player.show_subtitle.mock_calls, [mock.call(7), mock.call(None)]
+        )
+        self.assertEqual(self.ask("/api/subtitle", {"id": 3}).status_code, 409)
 
     def test_changes(self):
         a, b, c, d = self.queue.entries

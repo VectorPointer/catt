@@ -32,6 +32,8 @@ START_TIMEOUT = 30
 # one, the device still reports that one's end for a moment.
 IDLE_GRACE = 2
 POLL_INTERVAL = 0.3
+# For a change of the lyrics mode to be applied.
+MODE_WAIT = 0.7
 SAVE_INTERVAL = 5
 # Give up after this many videos in a row that can't be played: it is probably
 # not their fault (no network, YouTube changed something...).
@@ -328,6 +330,26 @@ class QueuePlayer:
     def playing(self):
         """The video on the device (its Prepared), or None."""
         return None if self.loading else self._playing
+
+    @property
+    def subtitles(self):
+        """The tracks of the current video, the one shown and which is the lyrics."""
+        info = self._captions.info if self.playing else {}
+        tracks = info.get("tracks", [])
+        ids = [t["id"] for t in tracks]
+        shown = next((i for i in info.get("active", []) if i in ids), None)
+        return tracks, shown, info.get("lyrics_track")
+
+    def show_subtitle(self, track_id):
+        """Show one, or None. The lyrics stay for the next songs."""
+        if track_id is not None and track_id == self.subtitles[2]:
+            captions.set_mode("under")
+            return True
+        if captions.get_mode() == "under":
+            captions.set_mode("auto")
+            # Until it is applied: it would hide the new ones along with the lyrics.
+            time.sleep(MODE_WAIT)
+        return self._captions.choose(track_id)
 
     def _seek(self, position):
         try:
