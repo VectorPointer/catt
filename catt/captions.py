@@ -94,7 +94,7 @@ class Captions:
     def show(self, content_id, tracks=(), lyrics=None, full_screen=False,
              lyrics_track=None):  # fmt: skip
         """`lyrics`: "synced", "plain", "none" (not found), "failed" (it
-        could not be known) or None (not a song).
+        could not be known), "searching" or None (not a song).
         `lyrics_track`: which of the tracks are the lyrics."""
         self._lyrics_track = lyrics_track
         self._content_id = content_id

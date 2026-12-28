@@ -38,6 +38,8 @@ yt-dlp = { version = ">=2025.11.12", extras = ["default"] }
 # secretstorage to read Chromium cookies encrypted with GNOME keyring.
 dbus-fast = { version = ">=2.0", markers = "sys_platform == 'linux'" }
 secretstorage = { version = ">=3.3", markers = "sys_platform == 'linux'" }
+# To fit the lyrics in music videos.
+numpy = ">=1.26"
 
 [tool.poetry.group.dev.dependencies]
 coverage = "*"

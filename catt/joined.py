@@ -484,6 +484,10 @@ class _Subtitles:
                             pass
             return self._cues[key]
 
+    def forget(self, prepared, slot):
+        with self._lock:
+            self._cues.pop((id(prepared), slot), None)
+
     def vtt(self, item, slot):
         lines = [
             "WEBVTT",
@@ -615,6 +619,10 @@ class JoinedCast:
             if abs(now - target - waited) > SEEK_TOLERANCE and waited < SEEK_TIMEOUT:
                 return target
         return now
+
+    def forget_lyrics(self, prepared):
+        """They have just been found: read them again."""
+        self._subtitles.forget(prepared, LYRICS_SLOT)
 
     def tracks_of(self, prepared):
         """Its subtitles, with the ids the device knows them by, and the lyrics' id."""

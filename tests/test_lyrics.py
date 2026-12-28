@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from catt import captions
+from catt import align
 from catt import lyrics
 from catt.local_stream import LocalStream
 from catt.local_stream import make_plan
@@ -70,27 +71,12 @@ class TestFind(unittest.TestCase):
                     lyrics.find(INFO, INFO["duration"])
 
     def test_fits_a_video_with_other_scenes(self):
-        texts = ["one two three", "four five", "six seven", "eight nine ten"]
-        texts += ["eleven twelve", "red green blue", "cat dog bird"]
-        lines = [(i * 5, i * 5 + 5, text, []) for i, text in enumerate(texts)]
-        heard = [
-            (start + 20 + k * 0.3, word)
-            for start, _, text, _ in lines
-            for k, word in enumerate(text.split())
-        ]
-        self.assertAlmostEqual(lyrics.find_offset(lines, heard), 20, delta=0.5)
-        other = [(time, word[::-1]) for time, word in heard]
-        self.assertIsNone(lyrics.find_offset(lines, other))
-        self.assertIsNone(lyrics.find_offset(lines, heard[:6]))
-
-        lrc = "\n".join(
-            "[00:{:05.2f}]{}".format(start, text) for start, _, text, _ in lines
-        )
+        alignment = align.Alignment(30, [20, None, 25])
         info = {**INFO, "duration": 70}
-        with mock.patch.object(lyrics, "caption_words", return_value=[heard]):
-            found = self.find(result(syncedLyrics=lrc, duration=35), info=info)
-        self.assertEqual(found.kind, "synced")
-        self.assertAlmostEqual(found.lines[0][0], 20, delta=0.5)
+        with mock.patch.object(align, "find", return_value=alignment):
+            found = self.find(result(), result(duration=70), info=info)
+        self.assertEqual(found.lines[0][:3], (21, 23.5, "First line"))
+        self.assertEqual(found.lines[-1][:3], (50, 55, "Chorus"))
 
     def test_synced(self):
         found = self.find(result(duration=90), result())

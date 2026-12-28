@@ -234,8 +234,8 @@ const TEXTS = {
     trust_title: "Remove the security warning", trust_get: "Download the certificate",
     trust_help: "The connection is encrypted, but the browser doesn't know this computer. Download its certificate and install it from the phone's settings: search for \u201cCA certificate\u201d. It is only valid for this page.",
     lyrics_none: "No lyrics found for this song. The mode is kept for the others.",
-    lyrics_failed: "The lyrics database didn't answer for this song.", lyrics_not_song: "This one is not a song.",
-    lyrics_plain: "These lyrics have no timing: only for karaoke, where they scroll slowly.",
+    lyrics_searching: "Looking for the lyrics…", lyrics_failed: "The lyrics database didn't answer for this song.", lyrics_not_song: "This one is not a song.",
+    lyrics_plain: "Nobody has timed the lyrics of this song: no karaoke or subtitles.",
     off_title: "Nothing is being cast", off_text: "Cast something from the computer, on the same Wi-Fi. This page connects by itself.",
     key_title: "This link is not valid", key_text: "Scan the code that the computer shows again.", connecting: "Connecting…",
     e_unavailable: "Not available on YouTube", e_not_youtube: "Only YouTube links can be added",
@@ -262,8 +262,8 @@ const TEXTS = {
     trust_title: "Quitar el aviso de seguridad", trust_get: "Descargar el certificado",
     trust_help: "La conexión va cifrada, pero el navegador no conoce este PC. Descarga su certificado e instálalo desde los ajustes del móvil: busca «certificado de CA». Solo sirve para esta página.",
     lyrics_none: "No se ha encontrado letra para esta canción. El modo se mantiene para las demás.",
-    lyrics_failed: "La base de datos de letras no ha respondido para esta canción.", lyrics_not_song: "Esto no es una canción.",
-    lyrics_plain: "Esta letra no tiene tiempos: solo sirve para el karaoke, donde se desplaza despacio.",
+    lyrics_searching: "Buscando la letra…", lyrics_failed: "La base de datos de letras no ha respondido para esta canción.", lyrics_not_song: "Esto no es una canción.",
+    lyrics_plain: "Nadie ha puesto tiempos a la letra de esta canción: sin karaoke ni subtítulos.",
     off_title: "No se está emitiendo nada", off_text: "Emite algo desde el PC, en el mismo wifi. Esta página se conecta sola.",
     key_title: "Este enlace no vale", key_text: "Vuelve a escanear el código que muestra el PC.", connecting: "Conectando…",
     e_unavailable: "No está disponible en YouTube", e_not_youtube: "Solo se pueden añadir enlaces de YouTube",
@@ -443,7 +443,7 @@ function draw() {
   // What this song can't have. The mode is kept for the others.
   const found = state.lyrics_found, none = found === null && !state.loading ? "not_song" : found;
   for (const b of $("lyrics").querySelectorAll("button")) {
-    b.disabled = ["none", "failed", "not_song"].includes(none) && b.dataset.mode === "karaoke";
+    b.disabled = ["none", "failed", "not_song", "plain"].includes(none) && b.dataset.mode === "karaoke";
   }
   drawSubtitles();
   $("no-lyrics").textContent = T["lyrics_" + none] || "";

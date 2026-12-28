@@ -148,6 +148,8 @@ class Prepared(threading.Thread):
             for seg in self.segments
             if "music_offtopic" in seg.categories
         ]
+        # It takes a while: its video can be played meanwhile.
+        self.drawing = not self._cancelled
         try:
             self.lyrics = lyrics.find(info, self.stream.duration, cuts)
             if self.lyrics:
@@ -157,12 +159,17 @@ class Prepared(threading.Thread):
             # down or answers something unexpected is not worth a failure.
             self.lyrics = None
             self.lyrics_failed = True
+        finally:
+            self.drawing = False
 
     def wants_full_screen(self, mode):
         """Whether the lyrics replace the video in this mode."""
-        return bool(self.lyrics) and (
-            mode == "karaoke" or (mode in ("auto", "under") and not self.has_video)
-        )
+        if not self.lyrics:
+            return False
+        if self.has_video:
+            # Without times it isn't a karaoke: the video is better.
+            return mode == "karaoke" and self.lyrics.synced
+        return mode != "off"
 
     def _start_stream(self, formats):
         stream = self.stream
@@ -192,19 +199,33 @@ class Prepared(threading.Thread):
                 echo_warning("Could not show the lyrics: {}".format(e))
         hq = HQStream(*formats, stream.local_ip, self.port, duration=stream.duration)
         hq.start()
-        for track in (stream.media_info or {}).get("tracks", ()):
+        self._add_tracks(hq)
+        return hq
+
+    def adopt_lyrics(self, other):
+        """Take those that another one with the same video has found."""
+        self.lyrics, self.has_video = other.lyrics, other.has_video
+        self.lyrics_failed = other.lyrics_failed
+        self._base = None
+        if self.hq and not self.full_screen and not self.has_lyrics_track:
+            self._add_lyrics(self.hq)
+
+    def _add_tracks(self, hq):
+        for track in (self.stream.media_info or {}).get("tracks", ()):
             track = {**track, "name": captions.track_name(track["name"])}
             if track["trackContentType"] == "text/vtt":
                 track["trackContentId"] = hq.add_download(
                     "subs{}.vtt".format(track["trackId"]), track["trackContentId"]
                 )
             self.tracks.append(track)
+        self._add_lyrics(hq)
+
+    def _add_lyrics(self, hq):
         if self.lyrics and self.lyrics.synced:
             url = hq.add_file("lyrics.vtt", lyrics.to_vtt(self.lyrics))
             self.tracks.append(
                 captions.text_track(captions.LYRICS_TRACK, url, "Lyrics")
             )
-        return hq
 
     @property
     def lyrics_kind(self):
@@ -212,6 +233,8 @@ class Prepared(threading.Thread):
             return None
         if self.lyrics:
             return self.lyrics.kind
+        if self.quick and self._base and not self._base.ready.is_set():
+            return "searching"
         return "failed" if self.lyrics_failed else "none"
 
     @property
@@ -575,16 +598,7 @@ class QueuePlayer:
         self.loading = False
         if self._on_playing and swapped_at is None:
             self._on_playing(stream)
-        tracks, lyrics_track = self.cst.tracks_of(prepared)
-        if not prepared.has_lyrics_track:
-            lyrics_track = None
-        self._captions.show(
-            content_id,
-            tracks,
-            prepared.lyrics_kind,
-            prepared.full_screen,
-            lyrics_track=lyrics_track,
-        )
+        lyrics_track = self._show_captions(prepared, content_id)
         if loaded:
             self._captions.settle(lyrics_track if self._mode == "under" else None)
         elif self._mode == "under":
@@ -595,6 +609,19 @@ class QueuePlayer:
         )
         self._show(prepared, content_id)
         return self._follow(prepared, content_id, key, position)
+
+    def _show_captions(self, prepared, content_id):
+        tracks, lyrics_track = self.cst.tracks_of(prepared)
+        if not prepared.has_lyrics_track:
+            lyrics_track = None
+        self._captions.show(
+            content_id,
+            tracks,
+            prepared.lyrics_kind,
+            prepared.full_screen,
+            lyrics_track=lyrics_track,
+        )
+        return lyrics_track
 
     def _start_position(self, prepared, key):
         """Where to start the first video, if anywhere but the beginning."""
@@ -850,7 +877,12 @@ class QueuePlayer:
             self._swap = None
             return False
         if swap.full_screen == prepared.full_screen:
-            # It could not be drawn after all.
+            if prepared.lyrics_kind == "searching" and not prepared.full_screen:
+                prepared.adopt_lyrics(swap)
+                self.cst.forget_lyrics(prepared)
+                self._show_captions(prepared, self._url(prepared))
+                self._captions.show_lyrics(self._mode == "under")
+            # Or it could not be drawn after all.
             self._drop_swap()
             return False
         if not swap.complete or self.cst.has(swap):

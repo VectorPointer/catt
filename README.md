@@ -140,11 +140,13 @@ going to or from full screen in about half a minute.
 
 If there are no lyrics the video (or the cover) is shown as usual. The start of each
 line is exact; within the line, the words are coloured at an estimated pace unless
-the database has their times. Lyrics without times scroll slowly, full screen only.
+the database has their times.
 Lyrics are matched by length, and moved around the parts without music that
 SponsorBlock knows (`music_offtopic`), so they stay in time in music videos.
-If the video is another cut of the song, they are moved to when YouTube's captions of
-the video hear them; without captions that agree, they are shown without times.
+Music videos have more scenes than the recording that the lyrics are timed for: catt
+compares the sound of both (it takes the recording from YouTube Music) and moves the
+lyrics to where each part is sung. Lyrics that nobody has timed are only shown,
+scrolling slowly, for songs without a video.
 
 Drawing them takes some 10 seconds per song; in a playlist, it is done while the
 previous one plays.
