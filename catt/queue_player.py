@@ -277,7 +277,7 @@ class QueuePlayer:
         self._resume = resume
         # To resume it later with the same order.
         self._queue_id = "{:.3f}".format(time.time())
-        self._saved_length = 0
+        self._saved_version = None
         self._played = 0
         self._show_lyrics = show_lyrics
         self._mode = captions.get_mode() if show_lyrics else None
@@ -298,6 +298,9 @@ class QueuePlayer:
         self._behind = None
         self._skipper = None
         self._command = None
+        self._target = None
+        # Whether the current video is not on the device yet.
+        self.loading = True
         self._wake = threading.Event()
 
     # --- commands, from other threads (MPRIS) ---
@@ -310,6 +313,16 @@ class QueuePlayer:
         """ "next" or "previous"."""
         self._command = command
         self._wake.set()
+
+    def jump(self, entry):
+        """Go to any video of the queue."""
+        self._target = entry
+        self.request("jump")
+
+    @property
+    def playing(self):
+        """The video on the device (its Prepared), or None."""
+        return None if self.loading else self._playing
 
     def _seek(self, position):
         try:
@@ -412,10 +425,15 @@ class QueuePlayer:
         """The next (or previous) video, being prepared; None at the end."""
         preload, self._preload = self._preload, None
         self._preload_failures = 0
-        if outcome == "previous":
+        target, self._target = self._target, None
+        if outcome == "jump":
+            if target is self.queue.upcoming or not self.queue.jump(target):
+                outcome = "next"
+        if outcome in ("previous", "jump"):
             if preload:
                 preload.stop()
-            self.queue.back()
+            if outcome == "previous":
+                self.queue.back()
             behind, self._behind = self._behind, None
             if behind and behind.entry is self.queue.current:
                 return behind
@@ -454,12 +472,14 @@ class QueuePlayer:
 
     def _play(self, prepared, first):
         """Cast a video and follow it. Returns how it ended: "finished", "next",
-        "previous", "failed", "stopped" (don't go on) or "quick" (it didn't start:
+        "previous", "jump", "failed", "stopped" (don't go on) or "quick" (it didn't start:
         better play its video while the lyrics are drawn)."""
         entry = self.queue.current
-        self._command = None
+        if not self._target:
+            self._command = None
         swapped_at, self._swap_position = self._swap_position, None
         first = first and swapped_at is None
+        self.loading = swapped_at is None
         if self._mpris:
             self._mpris.set_media(None, title=entry.title, duration=entry.duration)
         while not prepared.ready.wait(POLL_INTERVAL):
@@ -524,6 +544,7 @@ class QueuePlayer:
                 self._keep(old)
         if outcome:
             return outcome
+        self.loading = False
         if self._on_playing and swapped_at is None:
             self._on_playing(stream)
         tracks, lyrics_track = self.cst.tracks_of(prepared)
@@ -722,10 +743,9 @@ class QueuePlayer:
                 self._drop_swap()
 
     def _save_queue(self):
-        # The order is fixed: it only grows, with recommendations.
-        entries = list(self.queue.entries)
-        if len(entries) != self._saved_length:
-            self._saved_length = len(entries)
+        version, entries = self.queue.version, list(self.queue.entries)
+        if version != self._saved_version:
+            self._saved_version = version
             try:
                 resume_store.save_queue(
                     self._queue_id, [entry.to_dict() for entry in entries]
@@ -784,7 +804,7 @@ class QueuePlayer:
             return
         near = self._preload
         if near and near.ready.is_set() and not near.error and near.complete:
-            if near.entry is self.queue.upcoming and self._can_join(near):
+            if self._can_join(near) and self.queue.give(near.entry):
                 self.cst.join(near)
                 return
         if remaining < JOIN_LIMIT or not self.queue.has_next:
@@ -836,6 +856,12 @@ class QueuePlayer:
         return None
 
     def _preload_next(self, prepared, remaining):
+        near = self._preload
+        if near and near.entry and near.entry is not self.queue.upcoming:
+            # The queue has been changed.
+            if not self.cst.has(near):
+                near.stop()
+                self._preload = None
         if self._preload:
             if self._preload.ready.is_set() and self._preload.error:
                 # Look for the following one now, rather than when this ends.

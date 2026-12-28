@@ -115,6 +115,53 @@ class TestResume(unittest.TestCase):
             self.assertIsNone(resume.load_queue(missing))
 
 
+class TestChanges(unittest.TestCase):
+    def setUp(self):
+        self.queue = PlayQueue(entries(A, B, C, D))
+        self.queue.advance()
+
+    def ids(self):
+        return "".join(e.video_id[0] for e in self.queue.entries)
+
+    def test_only_what_is_yet_to_play_changes(self):
+        a, b, c, d = self.queue.entries
+        self.assertFalse(self.queue.move(a))
+        self.assertFalse(self.queue.move(d, before=b))
+        self.assertFalse(self.queue.remove(b))
+        self.assertTrue(self.queue.move(d, before=c))
+        self.assertEqual(self.ids(), "abdc")
+        self.assertTrue(self.queue.move(d))
+        self.assertEqual(self.ids(), "abcd")
+        self.assertTrue(self.queue.remove(c))
+        self.assertEqual((self.ids(), self.queue.current), ("abd", b))
+
+    def test_the_next_is_settled_once_given(self):
+        _, _, c, d = self.queue.entries
+        self.assertFalse(self.queue.give(d))
+        self.assertTrue(self.queue.give(c))
+        self.assertFalse(self.queue.remove(c))
+        self.assertFalse(self.queue.move(d, before=c))
+        self.queue.add(entries(A), following=True)
+        self.assertEqual(self.ids(), "abcad")
+        self.queue.clear()
+        self.assertEqual(self.ids(), "abc")
+        self.queue.advance()
+        self.assertIsNone(self.queue.settled)
+
+    def test_versions_and_limit(self):
+        before = self.queue.version
+        self.queue.add(entries(A))
+        self.assertGreater(self.queue.version, before)
+        with mock.patch("catt.playqueue.MAX_QUEUE", 6):
+            self.assertEqual(self.queue.add(entries(B, C, D)), 1)
+
+    def test_jump(self):
+        a = self.queue.entries[0]
+        self.assertTrue(self.queue.jump(a))
+        self.assertEqual(self.queue.current, a)
+        self.assertFalse(self.queue.jump(entries(A)[0]))
+
+
 class FakeCast:
     """A device that plays what it is told, until the test says otherwise."""
 
@@ -297,6 +344,26 @@ class TestPlayer(unittest.TestCase):
         # On the first one there is nothing before.
         self.player.request("previous")
         self.wait(lambda: self.cast.seeks == [0, 0])
+
+    def test_jump_and_changes_while_playing(self):
+        queue = PlayQueue(entries(A, B, C, D))
+        a, b, c, d = queue.entries
+        self.play(queue)
+        self.wait_loaded(A)
+        # The one that was ready is not the next anymore.
+        queue.move(d, before=b)
+        self.wait(lambda: B in FakePrepared.stopped)
+        self.cast.finish()
+        self.wait_loaded(A, D)
+        self.player.jump(c)
+        self.wait_loaded(A, D, C)
+        self.player.jump(a)
+        self.wait_loaded(A, D, C, A)
+        self.assertEqual(queue.current, a)
+        self.assertEqual(self.player.playing.entry, a)
+        self.cast.finish("CANCELLED")
+        self.wait_end()
+        self.assertIsNone(self.error)
 
     def test_does_not_wait_for_the_lyrics(self):
         """The video plays until they are drawn; skipping it stops drawing them."""

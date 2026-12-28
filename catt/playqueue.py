@@ -6,6 +6,7 @@ each video like a single one and prepares the next while one plays. When the
 playlist ends it can go on with YouTube's "mix" (its recommendations for a video).
 """
 
+import itertools
 import random
 import re
 import threading
@@ -22,6 +23,8 @@ MUSIC_HOST = "music.youtube.com"
 VIDEO_ID = re.compile(r"^[\w-]{11}$")
 # YouTube's own limit is 5000: reading that many takes minutes.
 MAX_ENTRIES = 500
+# What a queue can grow to.
+MAX_QUEUE = 2000
 # Mixes are endless: read a bit, and ask for another one when they run out.
 MIX_ENTRIES = 25
 # Going back further than this into a song restarts it, instead of going to the
@@ -74,8 +77,12 @@ class PlaylistLink:
 
 
 class Entry:
+    _keys = itertools.count(1)
+
     def __init__(self, video_id, title=None, duration=None, playlist_id=None, url=None,
                  channel=None):  # fmt: skip
+        # The same video may be several times in a queue.
+        self.key = next(self._keys)
         self.video_id = video_id
         self.title = title
         self.duration = duration
@@ -164,7 +171,11 @@ class PlayQueue:
         self.entries = entries
         self.index = index
         self._more = more
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        # Changes with the queue, for whoever shows or saves it.
+        self.version = 0
+        # The next one, once the device has it: it can't be another anymore.
+        self._given = None
 
     @classmethod
     def from_playlist(cls, entries, link, shuffle=False, more=None):
@@ -215,6 +226,7 @@ class PlayQueue:
         with self._lock:
             if entry in self.entries[self.index + 1 :]:
                 self.entries.remove(entry)
+                self.version += 1
 
     def peek(self):
         """The entry after the current one, or None. May block, to get more."""
@@ -228,6 +240,7 @@ class PlayQueue:
                         new.append(entry)
                 if new:
                     self.entries.extend(new)
+                    self.version += 1
                 else:
                     self._more = None
             if self.index + 1 < len(self.entries):
@@ -235,13 +248,96 @@ class PlayQueue:
             return None
 
     def advance(self):
-        if self.peek() is None:
-            return False
-        self.index += 1
-        return True
+        with self._lock:
+            if self.peek() is None:
+                return False
+            self.index += 1
+            self.version += 1
+            return True
 
     def back(self):
-        if self.index == 0:
-            return False
-        self.index -= 1
-        return True
+        with self._lock:
+            if self.index == 0:
+                return False
+            self.index -= 1
+            self.version += 1
+            return True
+
+    # --- changes while it plays. The current one and those before stay where they are,
+    # so its index is still valid for whoever is using it. ---
+
+    def give(self, entry):
+        """Settle the next one, because the device is being told of it. False if it
+        isn't the next one anymore."""
+        with self._lock:
+            if self.upcoming is not entry:
+                return False
+            if self._given is not entry:
+                self._given = entry
+                self.version += 1
+            return True
+
+    @property
+    def settled(self):
+        """The next one if it can't be changed anymore, or None."""
+        upcoming = self.upcoming
+        return upcoming if upcoming and upcoming is self._given else None
+
+    @property
+    def _free(self):
+        """Index of the first one that can be changed."""
+        return self.index + (2 if self.settled else 1)
+
+    def find(self, key):
+        return next((e for e in list(self.entries) if e.key == key), None)
+
+    def jump(self, entry):
+        """Go to any of them."""
+        with self._lock:
+            if entry not in self.entries:
+                return False
+            self.index = self.entries.index(entry)
+            self.version += 1
+            return True
+
+    def add(self, entries, following=False):
+        """Add videos after the current one, or at the end. Returns how many."""
+        with self._lock:
+            entries = entries[: max(0, MAX_QUEUE - len(self.entries))]
+            at = self._free if following else len(self.entries)
+            self.entries[at:at] = entries
+            self.version += 1
+            return len(entries)
+
+    def move(self, entry, before=None):
+        """Put one that is yet to be played before another, or at the end."""
+        with self._lock:
+            free = self.entries[self._free :]
+            if entry not in free or (before and before not in free) or entry is before:
+                return False
+            free.remove(entry)
+            free.insert(free.index(before) if before else len(free), entry)
+            self.entries[self._free :] = free
+            self.version += 1
+            return True
+
+    def remove(self, entry):
+        with self._lock:
+            if entry not in self.entries[self._free :]:
+                return False
+            self.entries.remove(entry)
+            self.version += 1
+            return True
+
+    def clear(self):
+        """Leave nothing after the current one."""
+        with self._lock:
+            del self.entries[self._free :]
+            self.version += 1
+
+    def shuffle(self):
+        with self._lock:
+            free = self.entries[self._free :]
+            random.shuffle(free)
+            self.entries[self._free :] = free
+            self.version += 1
