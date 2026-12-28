@@ -48,7 +48,9 @@ from .playqueue import MIX_ENTRIES
 from .playqueue import PlaylistLink
 from .playqueue import PlayQueue
 from .queue_player import QueuePlayer
+from .remote import RemoteServer
 from .remote_stream import RemoteStream
+from . import remote as remote_page
 from . import remote_stream
 from . import browser
 from . import captions
@@ -62,6 +64,7 @@ from .util import echo_json
 from .util import echo_status
 from .util import echo_thumbnail
 from .util import echo_warning
+from .util import get_local_ip
 from .util import human_time
 from .util import hunt_subtitles
 from .util import is_ipaddress
@@ -357,6 +360,12 @@ def cli(ctx, device):
     help="With -H: mix the end of each song of a queue with the start of the next "
     "one. Without it they go one right after the other.",
 )
+@click.option(
+    "--remote",
+    is_flag=True,
+    help="With -H: serve a web page to control the queue from a phone in the same "
+    "network (see `catt remote`).",
+)
 @click.pass_obj
 def cast(settings, **kwargs):
     try:
@@ -529,6 +538,7 @@ def _cast(
     autoplay: bool = False,
     lyrics: bool = False,
     crossfade: float = 0,
+    remote: bool = False,
     queue: list = None,
 ):
     if mark_watched:
@@ -537,7 +547,7 @@ def _cast(
         except ValueError as e:
             raise CliError(str(e))
     link = PlaylistLink.parse(video_url) if hq and not no_playlist else None
-    if lyrics and hq and not link and not title and not subtitles:
+    if (lyrics or remote) and hq and not link and not title and not subtitles:
         link = PlaylistLink.parse(video_url, single=True)
         if link:
             link.playlist_id = None
@@ -545,7 +555,7 @@ def _cast(
     if queue:
         # Resuming one: it is the same whatever its playlist has become.
         link = PlaylistLink.parse(video_url, single=True)
-    if link and (link.playlist_id or autoplay or lyrics or queue):
+    if link and (link.playlist_id or autoplay or lyrics or remote or queue):
         _cast_queue(
             settings,
             link,
@@ -560,6 +570,7 @@ def _cast(
             mark_watched=mark_watched,
             lyrics=lyrics,
             crossfade=crossfade,
+            remote=remote,
             saved=queue,
         )
         return
@@ -861,6 +872,7 @@ def _cast_queue(
     mark_watched,
     lyrics,
     crossfade=0,
+    remote=False,
     saved=None,
 ):
     """Cast the videos of a YouTube playlist one after another (see playqueue.py)."""
@@ -914,7 +926,7 @@ def _cast_queue(
         if mark_watched:
             _mark_watched(stream, mark_watched, background=True)
 
-    QueuePlayer(
+    player = QueuePlayer(
         cst,
         cst.device_info,
         queue,
@@ -927,7 +939,20 @@ def _cast_queue(
         resume=resume,
         show_lyrics=lyrics,
         crossfade=crossfade,
-    ).run()
+    )
+    server = None
+    if remote:
+        address = get_local_ip(cst.device_info.host)
+        if address:
+            server = RemoteServer(player, address, mark_watched)
+            server.start()
+        else:
+            echo_warning("Local IP-address could not be determined: no remote")
+    try:
+        player.run()
+    finally:
+        if server:
+            server.close()
 
 
 RESUME_SAVE_INTERVAL = 5
@@ -1115,10 +1140,14 @@ def _track_position(
     metavar="SECONDS",
     help="Mix the songs of a queue (see `cast --help`).",
 )
+@click.option(
+    "--remote", is_flag=True, help="Control the queue from a phone (see `cast --help`)."
+)
 @click.pass_context
 def resume(
-    ctx, sb_actions, mark_watched, audio_track, subs_track, autoplay, lyrics, crossfade
-):
+    ctx, sb_actions, mark_watched, audio_track, subs_track, autoplay, lyrics, crossfade,
+    remote,
+):  # fmt: skip
     entry = resume_store.last()
     if not entry:
         raise CliError("Nothing to resume")
@@ -1137,6 +1166,7 @@ def resume(
         autoplay=autoplay,
         lyrics=lyrics,
         crossfade=crossfade,
+        remote=remote,
         queue=resume_store.load_queue(entry.get("queue")),
     )
 
@@ -1156,6 +1186,20 @@ def lyrics(mode):
         captions.set_mode(mode)
     else:
         click.echo(captions.get_mode())
+
+
+@cli.command("remote", short_help="Link to control the queue from a phone.")
+@click.option(
+    "--new-key", is_flag=True, help="Make a new link: the previous ones stop working."
+)
+@click.pass_obj
+def remote_link(settings, new_key):
+    """Print the link of the page that `cast -H --remote` serves while it casts a
+    queue. Whoever has it, in the same network, can control the queue."""
+    address = get_local_ip(settings["selected_device"] or "192.168.1.1")
+    if not address:
+        raise CliError("Local IP-address could not be determined")
+    click.echo(remote_page.link(address, remote_page.get_key(renew=new_key)))
 
 
 @cli.command(short_help="List the audio and subtitle tracks of a local video.")

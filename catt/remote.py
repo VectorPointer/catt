@@ -1,0 +1,458 @@
+"""A web page to control a queue from a phone in the same network.
+
+catt serves it while it casts a queue (`--remote`). Nothing is told to, or accepted
+from, who doesn't have the key: it goes in the link's fragment (which browsers don't
+send) and then in a header (so other websites can't make requests in its name).
+"""
+
+import hmac
+import json
+import os
+import re
+import secrets
+import threading
+import time
+from http.server import BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+import requests
+import yt_dlp
+
+from . import captions
+from . import resume
+from .error import CattUserError
+from .playqueue import _Quiet
+from .playqueue import Entry
+from .playqueue import fetch_entries
+from .playqueue import PlaylistLink
+
+# Always the same, so that the page can be kept in the phone's home screen. Out of the
+# range that the streams use.
+PORT = 47800
+PAGE = Path(__file__).with_name("remote.html")
+MAX_BODY = 200_000
+REQUEST_TIMEOUT = 20
+SEARCH_RESULTS = 12
+MAX_IMPORT = 300
+MAX_QUERY = 200
+HEADERS = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": (
+        "default-src 'none'; img-src https://i.ytimg.com data:; connect-src 'self'; "
+        "style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; "
+        "form-action 'none'; frame-ancestors 'none'"
+    ),
+}
+
+
+# --- the key ---
+
+
+def _key_path():
+    return resume.state_dir() / "remote-key"
+
+
+def get_key(renew=False):
+    """The key of this computer; it is kept until it is renewed."""
+    path = _key_path()
+    if not renew:
+        try:
+            key = path.read_text().strip()
+            if len(key) >= 20:
+                return key
+        except OSError:
+            pass
+    key = secrets.token_urlsafe(18)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(key + "\n")
+    tmp.replace(path)
+    return key
+
+
+def link(address, key=None):
+    return "http://{}:{}/#{}".format(address, PORT, key or get_key())
+
+
+# --- finding videos ---
+
+
+class RemoteError(Exception):
+    """Something to tell the user: a code that the page translates."""
+
+
+def _extract(url, **options):
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "logger": _Quiet(),
+        "extract_flat": True,
+        "socket_timeout": 10,
+        **options,
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            return ydl.extract_info(url, download=False) or {}
+    except yt_dlp.utils.DownloadError:
+        raise RemoteError("unavailable")
+
+
+def search(text, count=SEARCH_RESULTS):
+    found = _extract("ytsearch{}:{}".format(count, text[:MAX_QUERY]))
+    return [
+        Entry(
+            e["id"], e.get("title"), e.get("duration"),
+            channel=e.get("channel") or e.get("uploader"),
+        )
+        for e in found.get("entries") or ()
+        if e.get("id") and e.get("live_status") not in ("is_live", "is_upcoming")
+    ]  # fmt: skip
+
+
+def from_link(url, browser=None):
+    """The videos that a YouTube link points to."""
+    # Links shared by the phone app.
+    url = re.sub(r"/(?:shorts|live)/([\w-]{11})\??", r"/watch?v=\1&", url)
+    parsed = PlaylistLink.parse(url, single=True)
+    if not parsed:
+        raise RemoteError("not_youtube")
+    if parsed.playlist_id:
+        try:
+            entries = fetch_entries(parsed.playlist_id, parsed.video_id, browser)[1]
+        except RuntimeError:
+            entries = []
+        if entries:
+            return entries
+        if not parsed.video_id:
+            raise RemoteError("unavailable")
+    try:
+        info = requests.get(
+            "https://www.youtube.com/oembed",
+            params={"url": "https://youtu.be/" + parsed.video_id, "format": "json"},
+            timeout=10,
+        )
+        if info.status_code in (400, 404):
+            raise RemoteError("unavailable")
+        # Others only mean that it can't be embedded.
+        info = info.json() if info.ok else {}
+    except (requests.RequestException, ValueError):
+        raise RemoteError("offline")
+    return [Entry(parsed.video_id, info.get("title"), channel=info.get("author_name"))]
+
+
+def _describe(entry):
+    return {
+        "key": entry.key,
+        "id": entry.video_id,
+        "title": entry.title or entry.video_id,
+        "channel": entry.channel,
+        "duration": entry.duration,
+    }
+
+
+# --- the remote ---
+
+
+class Remote:
+    """What the page can see and do. Each method `do_x` is an action."""
+
+    def __init__(self, player, browser=None):
+        self._player = player
+        self._queue = player.queue
+        self._cst = player.cst
+        # Whose private playlists can be added.
+        self._browser = browser
+        # The progress of a list being added: (done, total, missing).
+        self._import = None
+        self._import_id = 0
+        self._lock = threading.Lock()
+        # Those of another catt's queue aren't the same.
+        self._versions = secrets.token_hex(4) + "-{}"
+
+    def state(self, known=None):
+        """`known`: the version of the queue that the page already has."""
+        queue, playing = self._queue, self._player.playing
+        status = self._cst.media_status if playing else None
+        version = self._versions.format(queue.version)
+        info = self._cst.info
+        current = queue.current
+        result = {
+            "device": self._cst.cc_name,
+            "version": version,
+            "loading": playing is None,
+            "paused": bool(status) and status.player_state == "PAUSED",
+            "position": (status and status.adjusted_current_time) or 0,
+            "duration": (status and status.duration) or current.duration,
+            "volume": info.get("volume_level"),
+            "lyrics": captions.get_mode(),
+            "import": self._import,
+        }
+        if version != known:
+            settled = queue.settled
+            result["queue"] = [_describe(e) for e in list(queue.entries)]
+            result["current"] = current.key
+            result["settled"] = settled and settled.key
+        return result
+
+    def _entry(self, key):
+        entry = self._queue.find(key)
+        if not entry:
+            raise RemoteError("changed")
+        return entry
+
+    def do_toggle(self, data):
+        paused = self._cst.media_status.player_state == "PAUSED"
+        self._cst.play() if paused else self._cst.pause()
+
+    def do_next(self, data):
+        self._player.request("next")
+
+    def do_previous(self, data):
+        self._player.request("previous")
+
+    def do_seek(self, data):
+        self._cst.seek(max(0.0, float(data["position"])))
+
+    def do_volume(self, data):
+        self._cst.volume(min(1.0, max(0.0, float(data["level"]))))
+
+    def do_lyrics(self, data):
+        if data["mode"] not in captions.MODES:
+            raise ValueError("mode")
+        captions.set_mode(data["mode"])
+
+    def do_jump(self, data):
+        self._player.jump(self._entry(data["key"]))
+
+    def do_move(self, data):
+        before = self._entry(data["before"]) if data.get("before") else None
+        if not self._queue.move(self._entry(data["key"]), before):
+            raise RemoteError("changed")
+
+    def do_remove(self, data):
+        if not self._queue.remove(self._entry(data["key"])):
+            raise RemoteError("changed")
+
+    def do_shuffle(self, data):
+        self._queue.shuffle()
+
+    def do_clear(self, data):
+        self._stop_import()
+        self._queue.clear()
+
+    def do_search(self, data):
+        text = str(data["text"]).strip()
+        return {"results": [_describe(e) for e in search(text)] if text else []}
+
+    def do_add(self, data):
+        """`id` (with what the search said of it) or `link`; `where`: "now",
+        "next", "end" or "replace" (everything after the current one)."""
+        if data.get("link"):
+            entries = from_link(str(data["link"]), self._browser)
+        else:
+            video_id = str(data["id"])
+            if not re.fullmatch(r"[\w-]{11}", video_id):
+                raise ValueError("id")
+            entries = [
+                Entry(
+                    video_id, str(data.get("title") or "")[:300] or None,
+                    float(data["duration"]) if data.get("duration") else None,
+                    channel=str(data.get("channel") or "")[:200] or None,
+                )
+            ]  # fmt: skip
+        return {"added": self._add(entries, data.get("where"))}
+
+    def _add(self, entries, where):
+        if where == "replace":
+            self._stop_import()
+            self._queue.clear()
+        settled = self._queue.settled
+        first = entries[0]
+        if where == "now" and settled:
+            # It would be left behind.
+            entries = entries + [Entry(**settled.to_dict())]
+        added = self._queue.add(entries, following=where in ("now", "next"))
+        if not added:
+            raise RemoteError("full")
+        if where in ("now", "replace"):
+            self._player.jump(first)
+        return added
+
+    def do_import(self, data):
+        """Look for each line ("artist - song") and add the first result, in the
+        background."""
+        lines = [str(line).strip() for line in data["lines"]]
+        lines = [line for line in lines if line][:MAX_IMPORT]
+        if not lines:
+            raise RemoteError("empty")
+        with self._lock:
+            self._import_id += 1
+            number = self._import_id
+            self._import = {"done": 0, "total": len(lines), "missing": []}
+        threading.Thread(
+            target=self._run_import,
+            args=(number, lines, data.get("where") == "replace"),
+            daemon=True,
+        ).start()
+
+    def do_cancel(self, data):
+        self._stop_import()
+
+    def _stop_import(self):
+        with self._lock:
+            self._import_id += 1
+            self._import = None
+
+    def _run_import(self, number, lines, replace):
+        missing = []
+        for done, line in enumerate(lines, 1):
+            try:
+                entries = search(line, 1)
+            except RemoteError:
+                entries = []
+            with self._lock:
+                if self._import_id != number:
+                    return
+                if entries:
+                    if replace:
+                        self._queue.clear()
+                    self._queue.add(entries)
+                    if replace:
+                        replace = False
+                        self._player.jump(entries[0])
+                else:
+                    missing.append(line[:100])
+                self._import = {
+                    "done": done, "total": len(lines), "missing": list(missing),
+                }  # fmt: skip
+        time.sleep(8)
+        with self._lock:
+            if self._import_id == number and not missing:
+                self._import = None
+
+
+def _no_constants(name):
+    raise ValueError(name)
+
+
+class _Handler(BaseHTTPRequestHandler):
+    timeout = REQUEST_TIMEOUT
+    protocol_version = "HTTP/1.1"
+    server_version = "catt"
+    sys_version = ""
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code, body, kind="application/json"):
+        if not isinstance(body, bytes):
+            body = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", kind + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in HEADERS.items():
+            self.send_header(name, value)
+        if code >= 400:
+            # What is left of the request has not been read.
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _allowed(self):
+        given = self.headers.get("X-Catt-Key") or ""
+        if hmac.compare_digest(given.encode(), get_key().encode()):
+            return True
+        self._send(403, {"error": "key"})
+        return False
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        if url.path == "/":
+            self._send(200, PAGE.read_bytes(), "text/html")
+        elif url.path != "/api/state":
+            self._send(404, {"error": "unknown"})
+        elif self._allowed():
+            self._answer(lambda: self.server.remote.state(url.query))
+
+    def do_POST(self):
+        name = urlparse(self.path).path.removeprefix("/api/")
+        if not self._allowed():
+            return
+        action = getattr(self.server.remote, "do_" + name, None)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if not action or not 0 <= length <= MAX_BODY:
+            self._send(404 if not action else 413, {"error": "unknown"})
+            return
+        body = self.rfile.read(length)
+
+        def run():
+            data = json.loads(body or b"{}", parse_constant=_no_constants)
+            if not isinstance(data, dict):
+                raise ValueError("not an object")
+            return action(data) or {}
+
+        self._answer(run)
+
+    def _answer(self, function):
+        try:
+            result = function()
+        except RemoteError as e:
+            self._send(409, {"error": str(e)})
+        except (KeyError, TypeError, ValueError, OverflowError):
+            self._send(400, {"error": "unknown"})
+        except (CattUserError, OSError):
+            self._send(502, {"error": "device"})
+        except Exception:
+            # pychromecast's errors: the device doesn't answer.
+            self._send(502, {"error": "device"})
+        else:
+            self._send(200, result)
+
+
+class RemoteServer:
+    """Serves the page until it is closed, only in the network of the device."""
+
+    def __init__(self, player, address, browser=None, port=PORT):
+        self.address = address
+        self._port = port
+        self._remote = Remote(player, browser)
+        self._server = None
+        self._closed = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def _serve(self):
+        while not self._closed.is_set():
+            try:
+                server = ThreadingHTTPServer((self.address, self._port), _Handler)
+            except OSError:
+                # The catt that this one replaces may still be closing.
+                self._closed.wait(1)
+                continue
+            server.daemon_threads = True
+            server.remote = self._remote
+            self._server = server
+            if not self._closed.is_set():
+                server.serve_forever()
+            server.server_close()
+            return
+
+    def close(self):
+        self._closed.set()
+        if self._server:
+            # It would wait forever for a server that is about to start.
+            threading.Thread(target=self._server.shutdown, daemon=True).start()

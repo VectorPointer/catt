@@ -1,0 +1,214 @@
+import json
+import socket
+import stat
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import requests
+
+from catt import remote
+from catt.playqueue import Entry
+from catt.playqueue import PlayQueue
+
+A, B, C, D = ("aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd")
+
+
+def entries(*ids):
+    return [Entry(i, title=i[0], duration=10) for i in ids]
+
+
+class FakePlayer:
+    def __init__(self, queue):
+        self.queue, self.playing, self.requests = queue, object(), []
+        self.cst = mock.Mock(cc_name="TV", info={"volume_level": 0.4})
+        self.cst.media_status = SimpleNamespace(
+            player_state="PLAYING", adjusted_current_time=3.5, duration=10
+        )
+
+    def request(self, what):
+        self.requests.append(what)
+
+    def jump(self, entry):
+        return self.queue.jump(entry)
+
+
+class TestRemote(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        for name, value in (
+            ("resume.state_dir", lambda: self.folder),
+            ("captions.get_mode", lambda: "auto"),
+        ):
+            patch = mock.patch("catt.remote." + name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.queue = PlayQueue(entries(A, B, C, D))
+        self.player = FakePlayer(self.queue)
+        self.server = remote.RemoteServer(self.player, "127.0.0.1", port=self.port)
+        self.server.start()
+        self.addCleanup(self.server.close)
+        self.wait(lambda: self.server._server)
+        self.key = remote.get_key()
+
+    def wait(self, condition):
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+
+    def ask(self, path, data=None, key=None, body=None):
+        url = "http://127.0.0.1:{}{}".format(self.port, path)
+        headers = {"X-Catt-Key": self.key if key is None else key}
+        if data is None and body is None:
+            return requests.get(url, headers=headers, timeout=5)
+        body = json.dumps(data) if body is None else body
+        return requests.post(url, data=body, headers=headers, timeout=5)
+
+    def do(self, action, **data):
+        answer = self.ask("/api/" + action, data)
+        self.assertEqual(answer.status_code, 200, answer.text)
+        return answer.json()
+
+    def ids(self):
+        return "".join(e.video_id[0] for e in self.queue.entries)
+
+    def test_the_key_is_needed(self):
+        page = self.ask("/", key="")
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn(self.key, page.text)
+        self.assertIn("default-src 'none'", page.headers["Content-Security-Policy"])
+        for key in ("", "wrong", self.key + "x", "ñ".encode()):
+            self.assertEqual(self.ask("/api/state", key=key).status_code, 403)
+            self.assertEqual(self.ask("/api/next", {}, key=key).status_code, 403)
+        self.assertEqual(self.player.requests, [])
+
+    def test_the_key_is_private_and_can_be_renewed(self):
+        mode = (self.folder / "remote-key").stat().st_mode
+        self.assertEqual(stat.S_IMODE(mode), 0o600)
+        self.assertEqual(remote.get_key(), self.key)
+        new = remote.get_key(renew=True)
+        self.assertNotEqual(new, self.key)
+        # At once, also for the catt that is already running.
+        self.assertEqual(self.ask("/api/state").status_code, 403)
+        self.assertEqual(self.ask("/api/state", key=new).status_code, 200)
+
+    def test_state(self):
+        state = self.ask("/api/state").json()
+        self.assertEqual([e["id"] for e in state["queue"]], [A, B, C, D])
+        self.assertEqual(state["current"], state["queue"][0]["key"])
+        self.assertEqual((state["position"], state["volume"]), (3.5, 0.4))
+        again = self.ask("/api/state?{}".format(state["version"])).json()
+        self.assertNotIn("queue", again)
+        self.queue.add(entries(A))
+        changed = self.ask("/api/state?{}".format(state["version"])).json()
+        self.assertEqual(len(changed["queue"]), 5)
+        self.player.playing = None
+        self.assertTrue(self.ask("/api/state").json()["loading"])
+
+    def test_controls(self):
+        self.do("next")
+        self.do("previous")
+        self.assertEqual(self.player.requests, ["next", "previous"])
+        self.do("toggle")
+        self.player.cst.pause.assert_called_once()
+        self.do("seek", position=-4)
+        self.player.cst.seek.assert_called_once_with(0.0)
+        self.do("volume", level=7)
+        self.player.cst.volume.assert_called_once_with(1.0)
+        self.player.cst.pause.side_effect = RuntimeError
+        self.assertEqual(self.ask("/api/toggle", {}).json(), {"error": "device"})
+
+    def test_changes(self):
+        a, b, c, d = self.queue.entries
+        self.do("move", key=d.key, before=b.key)
+        self.assertEqual(self.ids(), "adbc")
+        self.do("remove", key=b.key)
+        self.assertEqual(self.ids(), "adc")
+        gone = self.ask("/api/remove", {"key": b.key})
+        self.assertEqual((gone.status_code, gone.json()), (409, {"error": "changed"}))
+        self.do("jump", key=c.key)
+        self.assertEqual(self.queue.current, c)
+
+    def test_add(self):
+        self.do("add", id="e" * 11, title="e", duration=5, where="next")
+        self.assertEqual(self.ids(), "aebcd")
+        self.do("add", id="f" * 11, where="end")
+        self.assertEqual(self.ids(), "aebcdf")
+        self.do("add", id="g" * 11, where="replace")
+        self.assertEqual(self.ids(), "ag")
+        self.assertEqual(self.queue.current.video_id, "g" * 11)
+        self.queue.add(entries(B, C))
+        self.queue.give(self.queue.upcoming)
+        self.do("add", id="h" * 11, where="now")
+        self.assertEqual(self.ids(), "agbhbc")
+        self.assertEqual(self.queue.current.video_id, "h" * 11)
+        with mock.patch("catt.remote.fetch_entries") as fetch:
+            fetch.return_value = ("list", entries(B, C))
+            url = "https://www.youtube.com/playlist?list=PL12345678901"
+            self.assertEqual(self.do("add", link=url)["added"], 2)
+        other = self.ask("/api/add", {"link": "https://example.com/x"})
+        self.assertEqual(other.json(), {"error": "not_youtube"})
+
+    def test_links_of_the_phone(self):
+        for url in (
+            "https://youtu.be/aaaaaaaaaaa?si=xyz",
+            "https://www.youtube.com/shorts/aaaaaaaaaaa?feature=share",
+            "https://music.youtube.com/watch?v=aaaaaaaaaaa&si=xyz",
+        ):
+            with mock.patch("catt.remote.requests.get") as get:
+                get.return_value.status_code = 200
+                get.return_value.json.return_value = {"title": "T", "author_name": "C"}
+                (entry,) = remote.from_link(url)
+            self.assertEqual((entry.video_id, entry.title), (A, "T"))
+
+    def test_import(self):
+        def search(text, count):
+            return entries(text[-1] * 11) if text != "nothing" else []
+
+        with mock.patch("catt.remote.search", search):
+            self.do("import", lines=["song x", "", "nothing", "song y"])
+            self.wait(lambda: self.server._remote._import["done"] == 3)
+        self.assertEqual(self.ids(), "abcdxy")
+        self.assertEqual(
+            self.ask("/api/state").json()["import"],
+            {"done": 3, "total": 3, "missing": ["nothing"]},
+        )
+        self.do("cancel")
+        self.assertIsNone(self.ask("/api/state").json()["import"])
+
+    def test_bad_requests(self):
+        for path, body, code in (
+            ("/api/seek", "{}", 400),
+            ("/api/seek", "[1]", 400),
+            ("/api/seek", "not json", 400),
+            ("/api/seek", '{"position": NaN}', 400),
+            ("/api/add", '{"id": "../../etc/x"}', 400),
+            ("/api/import", '{"lines": 3}', 400),
+            ("/api/import", '{"lines": []}', 409),
+            ("/api/nothing", "{}", 404),
+            ("/api/__init__", "{}", 404),
+            ("/api/next", " " * (remote.MAX_BODY + 1), 413),
+        ):
+            self.assertEqual(self.ask(path, body=body).status_code, code, (path, body))
+        self.assertEqual(self.ask("/remote.py").status_code, 404)
+
+    def test_waits_for_the_port(self):
+        other = remote.RemoteServer(self.player, "127.0.0.1", port=self.port)
+        other.start()
+        self.server.close()
+        self.wait(lambda: other._server)
+        self.assertEqual(self.ask("/api/state").status_code, 200)
+        other.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
