@@ -523,7 +523,10 @@ class MediaControllerMixin:
 
     def seek(self, seconds: int) -> None:
         if self._is_seekable:
-            self._cast.media_controller.seek(seconds)
+            try:
+                self._cast.media_controller.seek(seconds)
+            except pychromecast.error.RequestTimeout:
+                raise CastError("The device did not answer when seeking")
         else:
             raise CastError("Stream is not seekable")
 

@@ -1014,7 +1014,11 @@ def _track_position(
             if what == "skip":
                 click.echo("Skipped {} ({}).".format(seg.name, span))
                 # Not to the very end, so that playback finishes by itself.
-                cst.seek(min(seg.end, duration - 1) if duration else seg.end)
+                try:
+                    cst.seek(min(seg.end, duration - 1) if duration else seg.end)
+                except CastError as e:
+                    # It goes on playing: not a reason to stop.
+                    echo_warning(str(e))
                 # Let the new position show up in the status before checking again.
                 return 1.0
             click.echo("Segment: {} ({}), press next to skip.".format(seg.name, span))

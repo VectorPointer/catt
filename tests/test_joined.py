@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import requests
+from pychromecast.error import RequestTimeout
 
 from catt import captions
 from catt import joined
@@ -159,11 +160,11 @@ class TestJoined(Base):
         self.assertEqual((len(self.device.loaded), self.device.seeks), (1, []))
 
         self.cast.seek(20)
-        self.assertEqual(self.device.seeks, [68])
+        self.wait(lambda: self.device.seeks == [68])
         self.assertEqual(self.cast.media_status.adjusted_current_time, 20)
         # What was left out can't be reached.
         self.cast.seek(2)
-        self.assertEqual(self.device.seeks[-1], 60)
+        self.wait(lambda: self.device.seeks[-1] == 60)
         # Once the seek is over.
         self.wait(lambda: not self.cast._target)
         self.at(80)
@@ -186,9 +187,9 @@ class TestJoined(Base):
         self.join(self.b)
         self.at(48)
         self.cast.load(self.b, 0, join=True)
-        self.assertEqual(self.device.seeks, [60])
+        self.wait(lambda: self.device.seeks == [60])
         self.cast.load(self.a, 0, join=True)
-        self.assertEqual(self.device.seeks, [60, 0])
+        self.wait(lambda: self.device.seeks == [60, 0])
         self.assertEqual(self.cast.media_status.content_id, self.a.hq.url)
         self.assertEqual(self.cast.media_status.player_state, "PLAYING")
         # Another one does.
@@ -211,6 +212,30 @@ class TestJoined(Base):
             self.assertEqual(self.cast.media_status.adjusted_current_time, 20)
             self.wait(lambda: len(self.device.loaded) == 3)
         self.assertEqual(self.device.loaded[2][1], 20)
+
+    def test_a_seek_without_answer(self):
+        """The queue doesn't wait for it, nor fails: the video is loaded again."""
+        answer = threading.Event()
+        self.addCleanup(answer.set)
+
+        def seek(position):
+            self.device.seeks.append(position)
+            answer.wait(20)
+            raise RequestTimeout("seek", 10)
+
+        self.cast.load(self.a, 30, join=True)
+        with (
+            mock.patch.object(self.device, "seek", seek),
+            mock.patch("catt.joined.SEEK_TIMEOUT", 1.2),
+        ):
+            started = time.monotonic()
+            self.cast.seek(0)
+            self.assertLess(time.monotonic() - started, 0.5)
+            self.assertEqual(self.cast.media_status.adjusted_current_time, 0)
+            self.wait(lambda: len(self.device.loaded) == 2)
+            answer.set()
+        self.assertEqual(self.device.loaded[1][1], 0)
+        self.assertEqual(self.cast.media_status.player_state, "PLAYING")
 
     def test_another_version_of_the_video(self):
         other = stream(self.folder, "a2", [6] * 10)

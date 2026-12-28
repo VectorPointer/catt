@@ -297,6 +297,13 @@ class QueuePlayer:
         self._command = command
         self._wake.set()
 
+    def _seek(self, position):
+        try:
+            self.cst.seek(position)
+        except CastError as e:
+            # The queue goes on.
+            echo_warning(str(e))
+
     def skip_segment(self, seg):
         if self._ends_video(seg):
             self.request("next")
@@ -648,7 +655,7 @@ class QueuePlayer:
                     position > RESTART_AFTER + self._intro_end(prepared)
                     or not self.queue.has_previous
                 ):
-                    self.cst.seek(0)
+                    self._seek(0)
                     position, seeked_at = 0, now
                 elif command:
                     resume_store.forget(key)
@@ -664,7 +671,7 @@ class QueuePlayer:
                             resume_store.forget(key)
                             return "finished"
                         if seg:
-                            self.cst.seek(seg.end)
+                            self._seek(seg.end)
                             position, seeked_at = seg.end, now
                 last_check = now
                 if now - last_save >= SAVE_INTERVAL:

@@ -34,7 +34,10 @@ from types import SimpleNamespace
 
 import requests
 
+from pychromecast.error import PyChromecastError
+
 from . import captions
+from .error import CattUserError
 from .error import FormatError
 from .hq_stream import HLS_CONTENT_TYPE
 from .hq_stream import HLS_MEDIA_INFO
@@ -43,7 +46,7 @@ from .hq_stream import _HLSFileHandler
 
 # A seek is only trusted to have worked if it lands this close, this soon.
 SEEK_TOLERANCE = 8
-SEEK_TIMEOUT = 6
+SEEK_TIMEOUT = 5
 # How much of the stream the device is given in advance. It downloads some 10 seconds
 # ahead, and looks for news every few seconds.
 AHEAD = 24
@@ -721,10 +724,23 @@ class JoinedCast:
     def _seek(self, target):
         since = time.monotonic()
         self._target = (target, since)
-        self._cst.seek(target)
+        # Sometimes the device doesn't answer for a long time, or ever: nothing can
+        # wait for it. _check_seek sees whether it worked.
+        threading.Thread(
+            target=self._send_seek, args=(self._url, self._target), daemon=True
+        ).start()
         threading.Thread(
             target=self._check_seek, args=(self._url, self._target), daemon=True
         ).start()
+
+    def _send_seek(self, url, target):
+        with self._lock:
+            if self._url != url or self._target is not target:
+                return
+        try:
+            self._cst.seek(target[0])
+        except (CattUserError, PyChromecastError):
+            pass
 
     def _check_seek(self, url, target):
         """The device may not reach what was added lately: load it again then."""
