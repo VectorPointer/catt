@@ -42,6 +42,30 @@ stops playback). Downloads are fetched in parallel chunks, so a long video is
 ready in seconds to a minute. Sites without separate HD tracks fall back to the
 best combined format.
 
+### YouTube playlists and recommendations (`-H`, `--autoplay`)
+
+A link with a playlist is played whole, starting at its video:
+
+    catt cast -H "https://www.youtube.com/playlist?list=..."
+    catt cast -H --autoplay "https://www.youtube.com/watch?v=...&list=..."
+
+catt keeps the queue itself, so the videos have no ads and the same quality as
+single ones. The next one is prepared while the current one plays; videos that
+can't be played are skipped. "Next" and "previous" work from media widgets,
+`playerctl` and media keys (see MPRIS below). `catt resume` goes on with the
+playlist at the video where it was stopped.
+
+- `--autoplay`: at the end, go on with the videos YouTube recommends after the
+  last one (its "mix"), until you stop it. Also works from a single YouTube
+  Music song.
+- `-r`: random order. `-n`: only the video, not its playlist.
+- With `--mark-watched BROWSER`, playlists and recommendations are read as the
+  account signed in there: your private playlists work, and mixes are personal.
+- For music videos, `--sponsorblock --sb-actions music_offtopic=auto` skips the
+  parts without music (intros, dialogues...).
+
+The Chromecast takes a few seconds to start each video.
+
 ### Local videos: MKV, HEVC, AC3/DTS, picking tracks
 
 The Chromecast only plays MP4/WebM with H.264 (up to 1080p30 or 720p60) or

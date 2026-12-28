@@ -29,7 +29,7 @@ except ImportError:  # pragma: no cover - optional dependency
     AVAILABLE = False
 
 OBJECT_PATH = "/org/mpris/MediaPlayer2"
-TRACK_ID = "/org/catt/track/0"
+TRACK_ID = "/org/catt/track/{}"
 POLL_INTERVAL = 1.0
 # A position jump bigger than this (vs. the expected progress) is reported as a
 # seek, so widgets resynchronise their position slider.
@@ -40,8 +40,11 @@ US = 1_000_000
 class _State:
     """What the bridge shows: our media's status on the device, or nothing."""
 
-    def __init__(self, cst, content_id, skipper=None):
+    def __init__(self, cst, content_id, skipper=None, queue=None):
         self.cst = cst
+        # Playing a playlist: a QueuePlayer, for "next" and "previous".
+        self.queue = queue
+        self.track_id = TRACK_ID.format(0)
         self.content_id = content_id
         # Manual SponsorBlock: "next" skips the segment being played.
         self.skipper = skipper
@@ -51,8 +54,16 @@ class _State:
 
     def skip_segment(self):
         seg = self.skipper.take_active() if self.skipper else None
-        if seg:
+        if seg and self.queue:
+            self.queue.skip_segment(seg)
+        elif seg:
             self.cst.seek(seg.end)
+
+    def can_go_next(self):
+        return self.can_skip_segment() or bool(self.queue and self.queue.has_next)
+
+    def can_go_previous(self):
+        return self.queue is not None
 
     def status(self):
         status = self.cst.media_status
@@ -61,6 +72,9 @@ class _State:
         return status
 
     def playback_status(self):
+        if self.content_id is None:
+            # Between two videos of a queue.
+            return "Playing"
         status = self.status()
         state = status.player_state if status else None
         if state in ("PLAYING", "BUFFERING"):
@@ -153,10 +167,13 @@ if AVAILABLE:
         def Next(self):
             if self._state.can_skip_segment():
                 self._run(self._state.skip_segment)
+            elif self._state.can_go_next():
+                self._state.queue.request("next")
 
         @method()
         def Previous(self):
-            pass
+            if self._state.can_go_previous():
+                self._state.queue.request("previous")
 
         @method()
         def Seek(self, offset: "x"):
@@ -165,7 +182,7 @@ if AVAILABLE:
 
         @method()
         def SetPosition(self, track_id: "o", position: "x"):
-            if track_id == TRACK_ID and position >= 0:
+            if track_id == self._state.track_id and position >= 0:
                 self._run(lambda: self._state.cst.seek(position / US))
 
         @method()
@@ -194,6 +211,10 @@ if AVAILABLE:
         def Metadata(self) -> "a{sv}":
             return self._metadata
 
+        def set_metadata(self, metadata):
+            self._metadata = metadata
+            self.emit_properties_changed({"Metadata": metadata})
+
         @dbus_property()
         def Volume(self) -> "d":
             return self._state.volume()
@@ -217,11 +238,11 @@ if AVAILABLE:
 
         @dbus_property(access=PropertyAccess.READ)
         def CanGoNext(self) -> "b":
-            return self._state.can_skip_segment()
+            return self._state.can_go_next()
 
         @dbus_property(access=PropertyAccess.READ)
         def CanGoPrevious(self) -> "b":
-            return False
+            return self._state.can_go_previous()
 
         @dbus_property(access=PropertyAccess.READ)
         def CanPlay(self) -> "b":
@@ -248,25 +269,48 @@ class MprisBridge:
     """Runs the MPRIS service in a background thread while catt plays media."""
 
     def __init__(self, cst, content_id, title, device_name, url=None, artist=None,
-                 art_url=None, duration=None, skipper=None):  # fmt: skip
-        self._state = _State(cst, content_id, skipper)
+                 art_url=None, duration=None, skipper=None, queue=None):  # fmt: skip
+        self._state = _State(cst, content_id, skipper, queue)
         self._identity = "Chromecast ({})".format(device_name)
-        self._metadata = {"mpris:trackid": Variant("o", TRACK_ID)} if AVAILABLE else {}
-        if AVAILABLE:
-            if title:
-                self._metadata["xesam:title"] = Variant("s", title)
-            if artist:
-                self._metadata["xesam:artist"] = Variant("as", [artist])
-            if art_url:
-                self._metadata["mpris:artUrl"] = Variant("s", art_url)
-            if url:
-                self._metadata["xesam:url"] = Variant("s", url)
-            if duration:
-                self._metadata["mpris:length"] = Variant("x", int(duration * US))
+        self._tracks = 0
+        self._metadata = self._make_metadata(title, url, artist, art_url, duration)
         self._loop = None
         self._thread = None
         self._ready = threading.Event()
         self.error = None
+
+    def _make_metadata(self, title, url, artist, art_url, duration):
+        if not AVAILABLE:
+            return {}
+        metadata = {"mpris:trackid": Variant("o", self._state.track_id)}
+        if title:
+            metadata["xesam:title"] = Variant("s", title)
+        if artist:
+            metadata["xesam:artist"] = Variant("as", [artist])
+        if art_url:
+            metadata["mpris:artUrl"] = Variant("s", art_url)
+        if url:
+            metadata["xesam:url"] = Variant("s", url)
+        if duration:
+            metadata["mpris:length"] = Variant("x", int(duration * US))
+        return metadata
+
+    def set_media(self, content_id, title=None, url=None, artist=None, art_url=None,
+                  duration=None, skipper=None):  # fmt: skip
+        """Show another video, keeping the player on the bus. Without content_id,
+        one that is being prepared."""
+
+        def apply():
+            if content_id is None:
+                self._tracks += 1
+                self._state.track_id = TRACK_ID.format(self._tracks)
+            self._state.skipper = skipper
+            self._state.content_id = content_id
+            self._player.set_metadata(
+                self._make_metadata(title, url, artist, art_url, duration)
+            )
+
+        self._loop.call_soon_threadsafe(apply)
 
     def start(self):
         """Start the service; returns False (with .error set) if unavailable."""
@@ -341,7 +385,7 @@ class MprisBridge:
 
     async def _poll(self):
         """Signal changes, since the Chromecast pushes them to us, not to D-Bus."""
-        last_status = last_volume = last_can_next = None
+        last_status = last_volume = last_can_next = last_can_previous = None
         last_pos, last_time = self._state.position(), time.monotonic()
         while True:
             await asyncio.sleep(POLL_INTERVAL)
@@ -354,10 +398,14 @@ class MprisBridge:
             if volume != last_volume:
                 changed["Volume"] = volume
                 last_volume = volume
-            can_next = self._state.can_skip_segment()
+            can_next = self._state.can_go_next()
             if can_next != last_can_next:
                 changed["CanGoNext"] = can_next
                 last_can_next = can_next
+            can_previous = self._state.can_go_previous()
+            if can_previous != last_can_previous:
+                changed["CanGoPrevious"] = can_previous
+                last_can_previous = can_previous
             if changed:
                 self._player.emit_properties_changed(changed)
 

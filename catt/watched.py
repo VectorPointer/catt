@@ -68,7 +68,7 @@ class _Logger:
         self.problems.append(msg)
 
 
-def _open(browser):
+def _open(browser, **options):
     """A YoutubeDL with the browser's cookies, its logger, and whether they
     belong to a signed-in YouTube session."""
     logger = _Logger()
@@ -77,9 +77,9 @@ def _open(browser):
             "quiet": True,
             "no_warnings": False,
             "skip_download": True,
-            "mark_watched": True,
             "cookiesfrombrowser": browser,
             "logger": logger,
+            **options,
         }
     )
     try:
@@ -101,16 +101,25 @@ def _cannot_decrypt(logger):
     return any("decrypt" in p or "keyring" in p.lower() for p in logger.problems)
 
 
-def mark_watched(video_id, browser):
-    """Mark a YouTube video as watched for the account signed in to `browser`
-    (a parse_browser() tuple). Raises RuntimeError saying why it failed."""
-    ydl, logger, signed_in = _open(browser)
+def open_session(browser, **options):
+    """A YoutubeDL with the cookies of `browser` (a parse_browser() tuple), its
+    logger, and whether they are of a signed-in YouTube session."""
+    ydl, logger, signed_in = _open(browser, **options)
     if not signed_in and browser[2] is None and _cannot_decrypt(logger):
         for keyring in _FALLBACK_KEYRINGS:
             ydl.close()
-            ydl, logger, signed_in = _open(browser[:2] + (keyring,) + browser[3:])
+            ydl, logger, signed_in = _open(
+                browser[:2] + (keyring,) + browser[3:], **options
+            )
             if signed_in:
                 break
+    return ydl, logger, signed_in
+
+
+def mark_watched(video_id, browser):
+    """Mark a YouTube video as watched for the account signed in to `browser`
+    (a parse_browser() tuple). Raises RuntimeError saying why it failed."""
+    ydl, logger, signed_in = open_session(browser, mark_watched=True)
     with ydl:
         if not signed_in:
             reason = "not signed in to YouTube in {}".format(browser[0])

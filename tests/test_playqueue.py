@@ -1,0 +1,329 @@
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from catt import queue_player
+from catt.playqueue import Entry
+from catt.playqueue import PlaylistLink
+from catt.playqueue import PlayQueue
+from catt.queue_player import QueuePlayer
+from catt.sponsorblock import Segment
+
+A, B, C, D = ("aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd")
+WATCH = "https://www.youtube.com/watch?v="
+
+
+def entries(*ids):
+    return [Entry(i, title=i[0], duration=10, playlist_id="PL1") for i in ids]
+
+
+class TestLink(unittest.TestCase):
+    def test_playlists(self):
+        link = PlaylistLink.parse(WATCH + A + "&list=PL1&index=3&t=42s")
+        self.assertEqual((link.video_id, link.playlist_id), (A, "PL1"))
+        self.assertEqual(link.video_url, WATCH + A + "&t=42s")
+        link = PlaylistLink.parse("https://www.youtube.com/playlist?list=PL1")
+        self.assertEqual((link.video_id, link.playlist_id), (None, "PL1"))
+        link = PlaylistLink.parse("https://youtu.be/{}?list=PL1".format(A))
+        self.assertEqual((link.video_id, link.playlist_id), (A, "PL1"))
+
+    def test_music_song(self):
+        link = PlaylistLink.parse("https://music.youtube.com/watch?v=" + A)
+        self.assertEqual((link.video_id, link.playlist_id), (A, None))
+
+    def test_others(self):
+        for url in (
+            WATCH + A,
+            "https://www.youtube.com/@someone",
+            "https://vimeo.com/1?list=PL1",
+            "/home/me/video.mp4",
+            WATCH + "bad&list=PL1",
+        ):
+            self.assertIsNone(PlaylistLink.parse(url), url)
+
+
+class TestQueue(unittest.TestCase):
+    def test_starts_at_the_video(self):
+        link = PlaylistLink.parse(WATCH + B + "&list=PL1&t=9")
+        queue = PlayQueue.from_playlist(entries(A, B, C), link)
+        self.assertEqual((queue.current.video_id, queue.position), (B, "2/3"))
+        self.assertEqual(queue.current.url, WATCH + B + "&t=9")
+        self.assertTrue(queue.has_previous)
+
+    def test_video_not_in_the_playlist(self):
+        link = PlaylistLink.parse(WATCH + D + "&list=PL1")
+        queue = PlayQueue.from_playlist(entries(A, B), link)
+        self.assertEqual([e.video_id for e in queue.entries], [D, A, B])
+
+    def test_shuffle_keeps_the_video_first(self):
+        link = PlaylistLink.parse(WATCH + B + "&list=PL1")
+        queue = PlayQueue.from_playlist(entries(A, B, C, D), link, shuffle=True)
+        self.assertEqual(queue.current.video_id, B)
+        self.assertEqual({e.video_id for e in queue.entries}, {A, B, C, D})
+
+    def test_autoplay(self):
+        more = mock.Mock(side_effect=[entries(A, B, C), entries(A, B, C)])
+        queue = PlayQueue(entries(A, B), more=more)
+        self.assertTrue(queue.advance())
+        more.assert_not_called()
+        self.assertTrue(queue.advance())
+        self.assertEqual(queue.current.video_id, C)
+        # Nothing new: that's the end.
+        self.assertTrue(queue.has_next)
+        self.assertFalse(queue.advance())
+        self.assertFalse(queue.has_next)
+
+    def test_drop(self):
+        queue = PlayQueue(entries(A, B, C))
+        queue.drop(queue.peek())
+        self.assertEqual(queue.upcoming.video_id, C)
+        queue.drop(queue.current)
+        self.assertEqual(queue.current.video_id, A)
+
+
+class FakeCast:
+    """A device that plays what it is told, until the test says otherwise."""
+
+    cc_name = "TV"
+    app_active = True
+
+    def __init__(self):
+        self.loaded, self.seeks, self.killed = [], [], False
+        self.rejects = set()
+        self.media_status = self.status(None, "UNKNOWN")
+
+    @staticmethod
+    def status(content_id, state, position=0, reason=None):
+        return SimpleNamespace(
+            content_id=content_id,
+            player_state=state,
+            idle_reason=reason,
+            adjusted_current_time=position,
+            duration=10,
+        )
+
+    def add_media_listener(self, listener):
+        pass
+
+    def play_media_url(self, url, current_time=None, **kwargs):
+        self.loaded.append((url, current_time))
+        if url in self.rejects:
+            self.media_status = self.status(url, "IDLE", reason="ERROR")
+        else:
+            # Like the real one: at first, with the end of the previous video.
+            self.media_status = self.status(url, "IDLE", reason="INTERRUPTED")
+            playing = self.status(url, "PLAYING", current_time or 0)
+            threading.Timer(
+                0.15, lambda: setattr(self, "media_status", playing)
+            ).start()
+
+    def seek(self, position):
+        self.seeks.append(position)
+        self.at(position)
+
+    def at(self, position):
+        url = self.media_status.content_id
+        self.media_status = self.status(url, "PLAYING", position)
+
+    def finish(self, reason="FINISHED"):
+        url = self.media_status.content_id
+        self.media_status = self.status(url, "IDLE", reason=reason)
+
+    def kill(self):
+        self.killed = True
+
+
+class FakePrepared:
+    broken = ()
+    segments_of = {}
+    stopped = []
+    made = 0
+    hq = None
+
+    def __init__(self, get_entry, *args):
+        self.get_entry, self.entry, self.error = get_entry, None, None
+        self.stream = self.hq = None
+        FakePrepared.made += 1
+        self.segments = []
+        self.ready = threading.Event()
+        self.complete = True
+
+    def start(self):
+        self.entry = self.get_entry()
+        if self.entry:
+            vid = self.entry.video_id
+            if vid in self.broken:
+                self.error = "unavailable"
+            self.segments = [Segment(*s) for s in self.segments_of.get(vid, ())]
+            self.stream = SimpleNamespace(
+                video_url=vid, video_title=vid[0], video_id=vid, port=1, start_time=None,
+                guessed_content_type=None, video_thumbnail=None, stream_type="BUFFERED",
+                media_info=None, uploader="x", duration=10, is_local_file=False,
+                extractor="youtube",
+            )  # fmt: skip
+        self.ready.set()
+
+    def stop(self):
+        if self.entry:
+            FakePrepared.stopped.append(self.entry.video_id)
+
+
+class TestPlayer(unittest.TestCase):
+    def setUp(self):
+        FakePrepared.broken, FakePrepared.segments_of = (), {}
+        FakePrepared.stopped, FakePrepared.made = [], 0
+        self.store = mock.Mock()
+        self.store.get_position.return_value = None
+        for name, value in (
+            ("Prepared", FakePrepared),
+            ("MprisBridge", mock.Mock()),
+            ("resume_store", self.store),
+            ("POLL_INTERVAL", 0.01),
+            ("IDLE_GRACE", 0.1),
+        ):
+            patch = mock.patch.object(queue_player, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.cast = FakeCast()
+        self.superseded = None
+        self.error = None
+
+    def play(self, queue, **kwargs):
+        self.player = QueuePlayer(
+            self.cast, None, queue, lambda: self.superseded, 0.05, **kwargs
+        )
+
+        def run():
+            try:
+                self.player.run()
+            except Exception as e:
+                self.error = e
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def wait_loaded(self, *ids):
+        self.wait(lambda: [u for u, _ in self.cast.loaded] == list(ids), ids)
+        if ids[-1] not in self.cast.rejects:
+            self.wait(lambda: self.cast.media_status.player_state == "PLAYING")
+            time.sleep(0.15)
+
+    def wait(self, condition, what=""):
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, (what, self.cast.loaded))
+            time.sleep(0.01)
+
+    def wait_end(self):
+        self.thread.join(5)
+        self.assertFalse(self.thread.is_alive())
+
+    def test_plays_in_order_and_ends(self):
+        self.play(PlayQueue(entries(A, B)))
+        self.wait_loaded(A)
+        self.cast.finish()
+        self.wait_loaded(A, B)
+        self.cast.finish()
+        self.wait_end()
+        self.assertIsNone(self.error)
+        self.assertEqual(set(FakePrepared.stopped), {A, B})
+
+    def test_next_and_previous(self):
+        self.play(PlayQueue(entries(A, B, C)))
+        self.wait_loaded(A)
+        self.player.request("next")
+        self.wait_loaded(A, B)
+        # Well into it: starts it over. At its beginning: goes back.
+        self.cast.at(8)
+        self.player.request("previous")
+        self.wait(lambda: self.cast.seeks == [0])
+        self.player.request("previous")
+        self.wait_loaded(A, B, A)
+        # On the first one there is nothing before.
+        self.player.request("previous")
+        self.wait(lambda: self.cast.seeks == [0, 0])
+
+    def test_going_back_reuses_the_streams(self):
+        class WithStream(FakePrepared):
+            def start(self):
+                super().start()
+                if self.entry:
+                    self.hq = mock.Mock(description="HD", url=self.entry.video_id)
+
+        with mock.patch.object(queue_player, "Prepared", WithStream):
+            self.play(PlayQueue(entries(A, B)))
+            self.wait_loaded(A)
+            self.player.request("next")
+            self.wait_loaded(A, B)
+            self.player.request("previous")
+            self.wait_loaded(A, B, A)
+            self.player.request("next")
+            self.wait_loaded(A, B, A, B)
+            self.assertEqual((FakePrepared.made, FakePrepared.stopped), (2, []))
+            self.cast.finish("CANCELLED")
+            self.wait_end()
+        self.assertEqual(set(FakePrepared.stopped), {A, B})
+
+    def test_stop_or_replaced(self):
+        for end in (
+            lambda: self.cast.finish("CANCELLED"),
+            lambda: setattr(
+                self.cast, "media_status", FakeCast.status("other", "PLAYING")
+            ),
+            lambda: setattr(self, "superseded", time.monotonic()),
+        ):
+            self.cast, self.superseded = FakeCast(), None
+            self.play(PlayQueue(entries(A, B)))
+            self.wait_loaded(A)
+            end()
+            self.wait_end()
+            self.assertEqual(len(self.cast.loaded), 1)
+            self.assertFalse(self.cast.killed)
+            self.assertTrue(self.store.save.called)
+
+    def test_skips_what_cannot_be_played(self):
+        FakePrepared.broken = (B,)
+        self.cast.rejects = {C}
+        self.play(PlayQueue(entries(A, B, C, D)))
+        self.wait_loaded(A)
+        self.cast.finish()
+        self.wait_loaded(A, C, D)
+
+    def test_gives_up(self):
+        FakePrepared.broken = (A, B, C, D)
+        self.play(PlayQueue(entries(A, B, C, D, "eeeeeeeeeee")))
+        self.wait_end()
+        self.assertIn("unavailable", str(self.error))
+
+    def test_non_music_parts(self):
+        FakePrepared.segments_of = {
+            A: [
+                (0, 3, "music_offtopic", "auto"),
+                (5, 6, "music_offtopic", "auto"),
+                (8, 10, "music_offtopic", "auto"),
+            ]
+        }
+        self.play(PlayQueue(entries(A, B)), sb_actions={"music_offtopic": "auto"})
+        self.wait_loaded(A)
+        self.assertEqual(self.cast.loaded[0], (A, 3))
+        time.sleep(0.1)
+        self.cast.at(5.1)
+        self.wait(lambda: self.cast.seeks == [6])
+        time.sleep(1.1)
+        self.cast.at(8.1)
+        self.wait_loaded(A, B)
+        self.assertEqual(self.cast.seeks, [6])
+
+    def test_resumes_only_the_first(self):
+        self.store.get_position.return_value = 7
+        self.play(PlayQueue(entries(A, B)), resume=True)
+        self.wait_loaded(A)
+        self.cast.finish()
+        self.wait_loaded(A, B)
+        self.assertEqual(self.cast.loaded, [(A, 7), (B, 0)])
+
+
+if __name__ == "__main__":
+    unittest.main()

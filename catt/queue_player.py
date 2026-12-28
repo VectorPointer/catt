@@ -1,0 +1,557 @@
+"""Plays a PlayQueue on the Chromecast, one high quality stream after another."""
+
+import random
+import threading
+import time
+
+import click
+import requests
+
+from . import resume as resume_store
+from . import sponsorblock
+from .error import CastError
+from .error import CattUserError
+from .hq_stream import FULL_REMUX_WAIT
+from .hq_stream import HLS_CONTENT_TYPE
+from .hq_stream import HLS_MEDIA_INFO
+from .hq_stream import HQStream
+from .mpris import MprisBridge
+from .playqueue import RESTART_AFTER
+from .resume import resume_key
+from .stream_info import StreamInfo
+from .util import echo_warning
+from .util import human_time
+
+START_TIMEOUT = 30
+# How long a video being loaded may look failed or cancelled: right after another
+# one, the device still reports that one's end for a moment.
+IDLE_GRACE = 2
+POLL_INTERVAL = 0.3
+SAVE_INTERVAL = 5
+# Give up after this many videos in a row that can't be played: it is probably
+# not their fault (no network, YouTube changed something...).
+MAX_FAILURES = 4
+# Prepare the next video as soon as the current one plays, unless it is long:
+# streams are kept in /tmp, usually in RAM.
+LONG_VIDEO = 20 * 60
+PRELOAD_LONG_BEFORE = 90
+# Skipping a segment that ends this close to the end of the video ends it.
+END_MARGIN = 3
+# Without news from the device this long after the end, take it as ended.
+OVERDUE = 15
+
+
+class Prepared(threading.Thread):
+    """Gets a video ready to be cast, in the background."""
+
+    def __init__(self, get_entry, cast_info, ytdl_options, sb_actions, used_ports=()):
+        super().__init__(daemon=True)
+        self.entry = None
+        self.stream = None
+        self.hq = None
+        self.segments = []
+        self.error = None
+        self.ready = threading.Event()
+        self._get_entry = get_entry
+        self._cast_info = cast_info
+        self._ytdl_options = ytdl_options
+        self._sb_actions = sb_actions
+        self._used_ports = used_ports
+        self._cancelled = False
+        self._lock = threading.Lock()
+
+    def run(self):
+        try:
+            self.entry = self._get_entry()
+            if self.entry is not None and not self._cancelled:
+                self._prepare()
+        except Exception as e:
+            self.error = str(e) or type(e).__name__
+        self.ready.set()
+        if self.hq and not self.error:
+            self.hq.wait_for_ffmpeg()
+
+    def _prepare(self):
+        self.stream = StreamInfo(
+            self.entry.url, cast_info=self._cast_info, ytdl_options=self._ytdl_options
+        )
+        if not self.stream.local_ip:
+            raise CattUserError("Local IP-address could not be determined")
+        while self.stream.port in self._used_ports:
+            # Another video of the queue is being served there.
+            self.stream.port = random.randrange(45000, 47000)
+        if self._sb_actions and self.stream.video_id:
+            try:
+                self.segments = sponsorblock.fetch_segments(
+                    self.stream.video_id, self._sb_actions
+                )
+            except requests.RequestException:
+                pass
+        formats = self.stream.hq_formats
+        if formats and not self._cancelled:
+            hq = HQStream(
+                *formats,
+                self.stream.local_ip,
+                self.stream.port,
+                duration=self.stream.duration,
+            )
+            hq.start()
+            with self._lock:
+                if self._cancelled:
+                    hq.stop()
+                else:
+                    self.hq = hq
+
+    @property
+    def complete(self):
+        """Nothing left to download (so it doesn't compete with the next one)."""
+        return self.ready.is_set() and (not self.hq or self.hq.finished_remuxing)
+
+    def stop(self):
+        with self._lock:
+            self._cancelled = True
+            if self.hq:
+                self.hq.stop()
+
+
+class _LoadListener:
+    """Notices when the device can't load a video."""
+
+    def __init__(self):
+        self.failed = threading.Event()
+
+    def new_media_status(self, status):
+        pass
+
+    def load_media_failed(self, queue_item_id, error_code):
+        self.failed.set()
+
+
+class QueuePlayer:
+    """Casts the videos of a queue until it ends, is stopped or replaced.
+
+    `superseded` says if a newer catt is taking over the device, and since when
+    (a monotonic time or None); `on_playing(stream)` is called for each video.
+    """
+
+    def __init__(self, cst, cast_info, queue, superseded, supersede_grace,
+                 on_playing=None, ytdl_options=None, sb_actions=None, seek_to=None,
+                 resume=False):  # fmt: skip
+        self.cst = cst
+        self.queue = queue
+        self._cast_info = cast_info
+        self._superseded = superseded
+        self._supersede_grace = supersede_grace
+        self._on_playing = on_playing
+        self._ytdl_options = ytdl_options
+        self._sb_actions = sb_actions
+        self._seek_to = seek_to
+        self._resume = resume
+        self._listener = _LoadListener()
+        cst.add_media_listener(self._listener)
+        self._mpris = None
+        self._preload = None
+        self._preload_failures = 0
+        self._playing = None
+        # The previous video, kept to go back to it at once.
+        self._behind = None
+        self._skipper = None
+        self._command = None
+        self._wake = threading.Event()
+
+    # --- commands, from other threads (MPRIS) ---
+
+    @property
+    def has_next(self):
+        return self.queue.has_next
+
+    def request(self, command):
+        """ "next" or "previous"."""
+        self._command = command
+        self._wake.set()
+
+    def skip_segment(self, seg):
+        if self._ends_video(seg):
+            self.request("next")
+        else:
+            self.cst.seek(seg.end)
+
+    # --- playback ---
+
+    def run(self):
+        current = self._prepare(lambda: self.queue.current)
+        failures = 0
+        first = True
+        content_id = None
+        try:
+            while True:
+                outcome = self._play(current, first)
+                content_id = current.stream and self._url(current)
+                if outcome == "failed":
+                    failures += 1
+                    if failures >= MAX_FAILURES or not self.queue.has_next:
+                        raise CastError(current.error or "Playback has failed")
+                    echo_warning(
+                        "Skipping {}: {}".format(
+                            self.queue.current.title or self.queue.current.video_id,
+                            current.error or "the device could not play it",
+                        )
+                    )
+                elif outcome == "stopped":
+                    return
+                else:
+                    failures = 0
+                first = False
+                current = self._move(outcome)
+                if current is None:
+                    return
+        except BaseException:
+            # The stream dies with this process: don't leave the TV stuck on it.
+            try:
+                status = self.cst.media_status
+                if content_id is None and self._playing:
+                    content_id = self._url(self._playing)
+                if content_id and status.content_id == content_id:
+                    self.cst.kill()
+            except Exception:
+                pass
+            raise
+        finally:
+            if self._mpris:
+                self._mpris.stop()
+            for prepared in {*self._streams, current} - {None}:
+                prepared.stop()
+
+    @property
+    def _streams(self):
+        return [p for p in (self._playing, self._preload, self._behind) if p]
+
+    def _keep(self, old):
+        """Keep the video that was playing if it is next to the current one."""
+        if old.hq and (old.stream.duration or 0) <= LONG_VIDEO:
+            if old.entry is self.queue.upcoming and not self._preload:
+                self._preload = old
+                return
+            if old.entry is self.queue.preceding:
+                self._behind, old = old, self._behind
+        if old:
+            old.stop()
+
+    def _prepare(self, get_entry):
+        ports = {p.stream.port for p in self._streams if p.stream}
+        prepared = Prepared(
+            get_entry, self._cast_info, self._ytdl_options, self._sb_actions, ports
+        )
+        prepared.start()
+        return prepared
+
+    def _move(self, outcome):
+        """The next (or previous) video, being prepared; None at the end."""
+        preload, self._preload = self._preload, None
+        self._preload_failures = 0
+        if outcome == "previous":
+            if preload:
+                preload.stop()
+            self.queue.back()
+            behind, self._behind = self._behind, None
+            if behind and behind.entry is self.queue.current:
+                return behind
+            if behind:
+                behind.stop()
+        else:
+            if not self.queue.advance():
+                click.echo("End of the queue.")
+                return None
+            if preload:
+                # Its entry is known at once: the queue already has it.
+                while preload.entry is None and not preload.ready.wait(0.05):
+                    pass
+                if preload.entry is self.queue.current:
+                    return preload
+                preload.stop()
+        return self._prepare(lambda: self.queue.current)
+
+    @staticmethod
+    def _url(prepared):
+        return prepared.hq.url if prepared.hq else prepared.stream.video_url
+
+    def _interrupted(self, first):
+        """Why to stop waiting for a video to be ready, or None."""
+        if self._superseded():
+            return "stopped"
+        if not first and not self.cst.app_active:
+            # Stopped from the TV, a phone, `catt stop`...
+            return "stopped"
+        if self._command == "previous" and not self.queue.has_previous:
+            self._command = None
+        if self._command:
+            command, self._command = self._command, None
+            return command
+        return None
+
+    def _play(self, prepared, first):
+        """Cast a video and follow it. Returns how it ended: "finished", "next",
+        "previous", "failed" or "stopped" (don't go on)."""
+        entry = self.queue.current
+        self._command = None
+        if self._mpris:
+            self._mpris.set_media(None, title=entry.title, duration=entry.duration)
+        while not prepared.ready.wait(POLL_INTERVAL):
+            reason = self._interrupted(first)
+            if reason:
+                prepared.stop()
+                return reason
+        if prepared.error:
+            return "failed"
+        stream, hq = prepared.stream, prepared.hq
+        if hq:
+            if first:
+                click.echo("Remuxing {} with ffmpeg...".format(hq.description))
+            try:
+                hq.wait_until_remuxed(FULL_REMUX_WAIT)
+            except CattUserError as e:
+                prepared.error = str(e)
+                return "failed"
+        for seg in prepared.segments:
+            # It may have been played before.
+            seg.skipped = False
+        content_id = self._url(prepared)
+        key = resume_key(stream, entry.url)
+
+        position = self._start_position(prepared, key) if first else None
+        if position is None:
+            position = self._after_intro(prepared)
+
+        click.echo(
+            "Queue {}{}.".format(
+                self.queue.position, ": " + hq.description if hq else ""
+            )
+        )
+        click.echo(
+            'Playing "{}" on "{}"...'.format(stream.video_title, self.cst.cc_name)
+        )
+        self._listener.failed.clear()
+        self.cst.play_media_url(
+            content_id,
+            title=stream.video_title,
+            content_type=HLS_CONTENT_TYPE if hq else stream.guessed_content_type,
+            thumb=stream.video_thumbnail,
+            current_time=position,
+            stream_type="BUFFERED" if hq else stream.stream_type,
+            media_info={**(HLS_MEDIA_INFO if hq else {}), **(stream.media_info or {})},
+        )
+        old, self._playing = self._playing, prepared
+        try:
+            outcome = self._wait_until_playing(content_id)
+        finally:
+            # Only now: the device was playing it until this one loaded.
+            if old and old is not prepared:
+                self._keep(old)
+        if outcome:
+            return outcome
+        if self._on_playing:
+            self._on_playing(stream)
+        self._skipper = (
+            sponsorblock.Skipper(prepared.segments) if prepared.segments else None
+        )
+        self._show(prepared, content_id)
+        return self._follow(prepared, content_id, key, position)
+
+    def _start_position(self, prepared, key):
+        """Where to start the first video, if anywhere but the beginning."""
+        if self._seek_to is not None:
+            return self._seek_to
+        start = prepared.stream.start_time
+        if start:
+            click.echo("Starting at {} (from the link).".format(human_time(int(start))))
+            return start
+        saved = resume_store.get_position(key) if self._resume else None
+        if saved:
+            click.echo("Resuming at {}.".format(human_time(int(saved))))
+        return saved or None
+
+    @staticmethod
+    def _after_intro(prepared):
+        """Start after a segment to skip, rather than seeking once it plays."""
+        for seg in prepared.segments:
+            if seg.action == "auto" and seg.start < 1:
+                seg.skipped = True
+                return seg.end
+        return 0
+
+    def _show(self, prepared, content_id):
+        stream = prepared.stream
+        media = dict(
+            title=stream.video_title,
+            url=self.queue.current.queue_url,
+            artist=stream.uploader,
+            art_url=stream.video_thumbnail,
+            duration=stream.duration,
+            skipper=self._skipper,
+        )
+        if self._mpris:
+            self._mpris.set_media(content_id, **media)
+            return
+        self._mpris = MprisBridge(
+            self.cst, content_id, device_name=self.cst.cc_name, queue=self, **media
+        )
+        if not self._mpris.start():
+            self._mpris = None
+
+    def _wait_until_playing(self, content_id):
+        """None once the video plays, or else how it ended."""
+        started = time.monotonic()
+        idle_since = None
+        while True:
+            now = time.monotonic()
+            if now - started > START_TIMEOUT or self._listener.failed.is_set():
+                return "failed"
+            status = self.cst.media_status
+            idle = False
+            if status.content_id == content_id:
+                if status.player_state in ("PLAYING", "PAUSED"):
+                    return None
+                # While loading, it may still say why the previous video ended
+                # (FINISHED, or INTERRUPTED by this one).
+                idle = status.player_state == "IDLE" and status.idle_reason in (
+                    "CANCELLED",
+                    "ERROR",
+                )
+            idle_since = (idle_since or now) if idle else None
+            if idle_since and now - idle_since > IDLE_GRACE:
+                return "failed" if status.idle_reason == "ERROR" else "stopped"
+            # The app may take a moment to report itself after being launched.
+            if self._superseded() or (now - started > 5 and not self.cst.app_active):
+                return "stopped"
+            time.sleep(0.1)
+
+    def _ends_video(self, seg):
+        duration = self._playing and self._playing.stream.duration
+        return bool(duration) and seg.end >= duration - END_MARGIN
+
+    def _follow(self, prepared, content_id, key, position):
+        entry, stream = self.queue.current, prepared.stream
+        duration = stream.duration
+        last_save = seeked_at = float("-inf")
+
+        def save():
+            resume_store.save(
+                key, entry.queue_url, stream.video_title, position, duration, hq=True
+            )
+
+        gone = 0
+        try:
+            while True:
+                self._wake.wait(POLL_INTERVAL)
+                self._wake.clear()
+                now = time.monotonic()
+                status = self.cst.media_status
+                state = status.player_state
+                ours = status.content_id == content_id
+                if status.content_id and not ours:
+                    # Another video was cast over ours.
+                    save()
+                    return "stopped"
+                if ours and state == "IDLE":
+                    if status.idle_reason in ("FINISHED", "ERROR"):
+                        resume_store.forget(key)
+                        if self._superseded():
+                            return "stopped"
+                        return (
+                            "finished" if status.idle_reason == "FINISHED" else "failed"
+                        )
+                    save()
+                    return "stopped"
+                # An incomplete status may come in between: insist.
+                gone = 0 if ours and state != "UNKNOWN" else gone + 1
+                if gone and (gone > 10 or not self.cst.app_active):
+                    save()
+                    return "stopped"
+                if gone:
+                    continue
+                since = self._superseded()
+                if since and now - since > self._supersede_grace:
+                    save()
+                    return "stopped"
+
+                # After a seek, the status takes a moment to show the new position.
+                if now - seeked_at > 1 and status.adjusted_current_time is not None:
+                    position = status.adjusted_current_time
+                duration = status.duration or duration
+                command, self._command = self._command, None
+                if command == "previous" and (
+                    position > RESTART_AFTER + self._intro_end(prepared)
+                    or not self.queue.has_previous
+                ):
+                    self.cst.seek(0)
+                    position, seeked_at = 0, now
+                elif command:
+                    resume_store.forget(key)
+                    return command
+                if state == "PLAYING":
+                    if duration and position > duration + OVERDUE:
+                        resume_store.forget(key)
+                        return "finished"
+                    if self._skipper and now - seeked_at > 1:
+                        seg = self._check_segments(position)
+                        if seg and self._ends_video(seg):
+                            resume_store.forget(key)
+                            return "finished"
+                        if seg:
+                            self.cst.seek(seg.end)
+                            position, seeked_at = seg.end, now
+                if now - last_save >= SAVE_INTERVAL:
+                    save()
+                    last_save = now
+                if not since:
+                    self._preload_next(prepared, (duration or 0) - position)
+        except BaseException:
+            save()
+            raise
+
+    @staticmethod
+    def _intro_end(prepared):
+        first = prepared.segments[0] if prepared.segments else None
+        return first.end if first and first.skipped and first.start < 1 else 0
+
+    def _check_segments(self, position):
+        """The segment to skip now, if any."""
+        result = self._skipper.update(position)
+        if not result:
+            return None
+        what, seg = result
+        span = "{} -> {}".format(human_time(int(seg.start)), human_time(int(seg.end)))
+        if what == "skip":
+            click.echo("Skipped {} ({}).".format(seg.name, span))
+            return seg
+        click.echo("Segment: {} ({}), press next to skip.".format(seg.name, span))
+        return None
+
+    def _preload_next(self, prepared, remaining):
+        if self._preload:
+            if self._preload.ready.is_set() and self._preload.error:
+                # Look for the following one now, rather than when this ends.
+                echo_warning(
+                    "Skipping {}: {}".format(
+                        self._preload.entry.title or self._preload.entry.video_id
+                        if self._preload.entry
+                        else "the next video",
+                        self._preload.error,
+                    )
+                )
+                self._preload_failures += 1
+                if self._preload.entry and self._preload_failures < MAX_FAILURES:
+                    self.queue.drop(self._preload.entry)
+                    self._preload = None
+            return
+        if self._preload_failures >= MAX_FAILURES or not prepared.complete:
+            return
+        upcoming = self.queue.upcoming
+        if (
+            upcoming
+            and (upcoming.duration or 0) > LONG_VIDEO
+            and remaining > PRELOAD_LONG_BEFORE
+        ):
+            return
+        if self.queue.has_next:
+            self._preload = self._prepare(self.queue.peek)

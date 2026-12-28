@@ -37,6 +37,13 @@ from . import local_stream
 from .error import FormatError
 from .http_server import serve_file
 from .mpris import MprisBridge
+from .playqueue import Entry
+from .playqueue import fetch_entries
+from .playqueue import MAX_ENTRIES
+from .playqueue import MIX_ENTRIES
+from .playqueue import PlaylistLink
+from .playqueue import PlayQueue
+from .queue_player import QueuePlayer
 from . import instances
 from . import resume as resume_store
 from . import sponsorblock as sponsorblock_api
@@ -209,7 +216,8 @@ def cli(ctx, device):
     "-r",
     "--random-play",
     is_flag=True,
-    help="Play random item from playlist, if applicable.",
+    help="Play random item from playlist, if applicable. With -H, play a "
+    "YouTube playlist in random order.",
 )
 @click.option(
     "--no-subs",
@@ -258,7 +266,7 @@ def cli(ctx, device):
     is_flag=True,
     help="Keep catt process alive until playback has ended. "
     "Only useful when casting remote files, as catt is already running a server when casting local files. "
-    "Currently exits after playback of single media, so not useful with playlists yet.",
+    "Exits after playback of single media, except for YouTube playlists with -H.",
 )
 @click.option(
     "--stream-type",
@@ -316,6 +324,12 @@ def cli(ctx, device):
     help="Local videos: subtitle track to show, like --audio-track; 'off' for "
     "none. Default: the file's forced or default track, or a subtitle file "
     "next to the video.",
+)
+@click.option(
+    "--autoplay",
+    is_flag=True,
+    help="With -H: when a YouTube playlist (or a YouTube Music song) ends, go on "
+    "with the videos YouTube recommends after it, until stopped.",
 )
 @click.pass_obj
 def cast(settings, **kwargs):
@@ -409,12 +423,29 @@ def _cast(
     mark_watched: str = None,
     audio_track: str = None,
     subs_track: str = None,
+    autoplay: bool = False,
 ):
     if mark_watched:
         try:
             mark_watched = watched.parse_browser(mark_watched)
         except ValueError as e:
             raise CliError(str(e))
+    link = PlaylistLink.parse(video_url) if hq and not no_playlist else None
+    if link and (link.playlist_id or autoplay):
+        _cast_queue(
+            settings,
+            link,
+            shuffle=random_play,
+            autoplay=autoplay,
+            ytdl_option=ytdl_option,
+            seek_to=seek_to,
+            volume=volume,
+            resume=resume,
+            sponsorblock=sponsorblock,
+            sb_actions=sb_actions,
+            mark_watched=mark_watched,
+        )
+        return
     controller = "default" if force_default or ytdl_option or hq else None
     playlist_playback = False
     st_thr = su_thr = subs = hq_stream = None
@@ -433,11 +464,7 @@ def _cast(
     # device makes the previous one step aside (see instances.py).
     will_track = not media_is_image and (stream.is_local_file or block or hq)
     if will_track:
-        # Closing the terminal (SIGHUP) or `kill` (SIGTERM) would otherwise skip
-        # the cleanup below: turn them into a normal exit.
-        for sig in (signal.SIGTERM, signal.SIGHUP):
-            signal.signal(sig, lambda signum, frame: sys.exit(128 + signum))
-        signal.signal(instances.SUPERSEDE_SIGNAL, _on_superseded)
+        _handle_signals()
     _RUN["device_id"] = cst.device_id
     instances.claim(cst.device_id, stay_alive=will_track)
 
@@ -666,6 +693,92 @@ def _cast(
             hq_stream.stop()
 
 
+def _handle_signals():
+    # Closing the terminal (SIGHUP) or `kill` (SIGTERM) would otherwise skip the
+    # cleanup when playback ends: turn them into a normal exit.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda signum, frame: sys.exit(128 + signum))
+    signal.signal(instances.SUPERSEDE_SIGNAL, _on_superseded)
+
+
+def _cast_queue(
+    settings,
+    link,
+    shuffle,
+    autoplay,
+    ytdl_option,
+    seek_to,
+    volume,
+    resume,
+    sponsorblock,
+    sb_actions,
+    mark_watched,
+):
+    """Cast the videos of a YouTube playlist one after another (see playqueue.py)."""
+    try:
+        actions = sponsorblock_api.parse_actions(sb_actions) if sponsorblock else None
+    except ValueError as e:
+        raise CliError(str(e))
+
+    def recommended(entry):
+        try:
+            return fetch_entries(
+                "RD" + entry.video_id, entry.video_id, mark_watched, MIX_ENTRIES
+            )[1]
+        except RuntimeError as e:
+            echo_warning("Could not get recommendations: {}".format(e))
+            return []
+
+    entries = []
+    if link.playlist_id:
+        mix = link.playlist_id.startswith("RD")
+        try:
+            name, entries = fetch_entries(
+                link.playlist_id,
+                link.video_id,
+                mark_watched,
+                MIX_ENTRIES if mix else MAX_ENTRIES,
+            )
+            if entries:
+                click.echo('Playlist "{}": {} videos.'.format(name, len(entries)))
+        except RuntimeError as e:
+            if not link.video_id:
+                raise CliError("Could not read the playlist: {}".format(e))
+            echo_warning("Could not read the playlist ({}), one video only".format(e))
+    if not entries:
+        if not link.video_id:
+            raise CliError("Playlist is empty")
+        entries = [Entry(link.video_id)]
+    queue = PlayQueue.from_playlist(
+        entries, link, shuffle=shuffle, more=recommended if autoplay else None
+    )
+
+    cst = setup_cast(settings["selected_device"], prep="app", controller="default")
+    _handle_signals()
+    _RUN["device_id"] = cst.device_id
+    instances.claim(cst.device_id, stay_alive=True)
+    if volume is not None:
+        cst.volume(volume / 100.0)
+
+    def on_playing(stream):
+        _RUN["playing"] = True
+        if mark_watched:
+            _mark_watched(stream, mark_watched, background=True)
+
+    QueuePlayer(
+        cst,
+        cst.device_info,
+        queue,
+        superseded=lambda: _RUN["superseded_at"],
+        supersede_grace=SUPERSEDE_GRACE,
+        on_playing=on_playing,
+        ytdl_options=ytdl_option,
+        sb_actions=actions,
+        seek_to=seek_to,
+        resume=resume,
+    ).run()
+
+
 RESUME_SAVE_INTERVAL = 5
 SEGMENT_POLL_INTERVAL = 1
 
@@ -726,7 +839,8 @@ def _track_position(
             )
             if what == "skip":
                 click.echo("Skipped {} ({}).".format(seg.name, span))
-                cst.seek(seg.end)
+                # Not to the very end, so that playback finishes by itself.
+                cst.seek(min(seg.end, duration - 1) if duration else seg.end)
                 # Let the new position show up in the status before checking again.
                 return 1.0
             click.echo("Segment: {} ({}), press next to skip.".format(seg.name, span))
@@ -803,8 +917,13 @@ def _track_position(
     help="Local videos: subtitle track (see `cast --help`). "
     "Default: the one chosen last time.",
 )
+@click.option(
+    "--autoplay",
+    is_flag=True,
+    help="Go on with YouTube's recommendations after a playlist (see `cast --help`).",
+)
 @click.pass_context
-def resume(ctx, sb_actions, mark_watched, audio_track, subs_track):
+def resume(ctx, sb_actions, mark_watched, audio_track, subs_track, autoplay):
     entry = resume_store.last()
     if not entry:
         raise CliError("Nothing to resume")
@@ -820,6 +939,7 @@ def resume(ctx, sb_actions, mark_watched, audio_track, subs_track):
         mark_watched=mark_watched,
         audio_track=audio_track or tracks.get("audio_track"),
         subs_track=subs_track or tracks.get("subs_track"),
+        autoplay=autoplay,
     )
 
 

@@ -283,6 +283,12 @@ class HQStream:
             v.get("width"), v.get("height"), int(a.get("abr") or a.get("tbr") or 0)
         )
 
+    def wait_for_ffmpeg(self):
+        """Block until ffmpeg ends. It is killed when the thread that started it
+        does (see _die_with_parent), so a short-lived thread must wait here."""
+        if self._ffmpeg:
+            self._ffmpeg.wait()
+
     @property
     def finished_remuxing(self):
         return self._ffmpeg is not None and self._ffmpeg.poll() is not None

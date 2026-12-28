@@ -565,6 +565,18 @@ class PlaybackBaseMixin:
         return str(self._cast.uuid)
 
     @property
+    def app_active(self) -> bool:
+        """Whether our app is still the one running on the device."""
+        return self._cast.app_id == self._cast_listener.app_id
+
+    def add_media_listener(self, listener) -> None:
+        self._cast.media_controller.register_status_listener(listener)
+
+    @property
+    def device_info(self):
+        return self._cast.cast_info
+
+    @property
     def media_status(self):
         return self._cast.media_controller.status
 
