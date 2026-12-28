@@ -29,6 +29,7 @@ from catt.controllers import YOUTUBE_APP_ID
 from catt.controllers import YoutubeCastController
 from catt.discovery import get_cast_with_ip
 from catt.discovery import get_casts
+from pychromecast.models import HostServiceInfo
 from catt.error import CastError
 from catt.stream_info import StreamInfo
 from catt.util import guess_mime
@@ -285,6 +286,14 @@ class TestDiscoveryTimeout(unittest.TestCase):
             ),
         ):
             yield browser
+
+    def test_get_casts_can_reconnect_without_discovery(self):
+        fake_cast = mock.Mock()
+        client = fake_cast.socket_client
+        client.host, client.port, client.services = "1.2.3.4", 8009, {"by name"}
+        with self._patch_discovery(fake_cast):
+            get_casts()
+        self.assertEqual(client.services, {HostServiceInfo("1.2.3.4", 8009)})
 
     def test_get_casts_raises_casterror_when_device_does_not_connect(self):
         fake_cast = mock.Mock()

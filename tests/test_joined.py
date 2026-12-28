@@ -32,7 +32,9 @@ class Device:
     """Plays what it is told. The tests move its clock."""
 
     cc_name = "TV"
-    app_active = True
+    app_active = is_connected = True
+    other_app = False
+    losses = 0
 
     def __init__(self):
         self.loaded, self.seeks = [], []

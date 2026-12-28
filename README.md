@@ -98,6 +98,12 @@ the next one, sound and picture, leaving out the silence around them. This means
   going back to the previous video, loads it, which takes a few seconds. So do videos
   over 20 minutes.
 
+### If the computer is suspended or loses the network
+
+The device goes on for some 10 seconds, with what it had downloaded. If the computer is
+back within two minutes, `cast -H` or `-b` goes on from where it was. After that it
+ends, and `catt resume` can be used.
+
 ### Remote for the phone (`--remote`, `catt remote`)
 
     catt cast -H --remote "https://www.youtube.com/watch?v=...&list=..."

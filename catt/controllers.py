@@ -17,6 +17,7 @@ from pychromecast.controllers.media import (
     MediaStatusListener as PyChromecastMediaStatusListener,
 )
 from pychromecast.controllers.youtube import YouTubeController
+from pychromecast.socket_client import CONNECTION_STATUS_LOST
 
 from .discovery import get_cast
 from .error import AppSelectionError
@@ -314,6 +315,9 @@ class CastController:
 
         self._cast_listener = CastStatusListener(app.id, self._cast.app_id)
         self._cast.register_status_listener(self._cast_listener)
+        # Times that the connection was lost.
+        self.losses = 0
+        self._cast.register_connection_listener(self)
 
         try:
             self._cast.register_handler(self._controller)  # type: ignore
@@ -336,6 +340,29 @@ class CastController:
                 self._cast_listener.app_ready,
                 'app "{}" to become ready'.format(self._cast_listener.app_id),
             )
+
+    def new_connection_status(self, status):
+        if status.status == CONNECTION_STATUS_LOST:
+            self.losses += 1
+
+    @property
+    def is_connected(self) -> bool:
+        return self._cast.socket_client.is_connected
+
+    @property
+    def other_app(self) -> bool:
+        """Whether the device is running something that isn't ours."""
+        return self._cast.app_id not in (
+            None,
+            BACKDROP_APP_ID,
+            self._cast_listener.app_id,
+        )
+
+    def ask_status(self, callback) -> None:
+        """Update what is known of what it plays; `callback()` once it answers."""
+        self._cast.media_controller.update_status(
+            callback_function=lambda answered, _: answered and callback()
+        )
 
     def prep_control(self):
         """Make sure chromecast is not idle."""

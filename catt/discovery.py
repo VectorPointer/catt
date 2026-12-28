@@ -4,6 +4,7 @@ from typing import Union
 
 import pychromecast
 from pychromecast.error import RequestTimeout
+from pychromecast.models import HostServiceInfo
 
 from .error import CastError
 from .util import is_ipaddress
@@ -34,6 +35,14 @@ def _wait_for_cast(cast: pychromecast.Chromecast, description: str) -> None:
         raise CastError(msg)
 
 
+def _remember_address(cast: pychromecast.Chromecast) -> None:
+    """If the connection is lost, connect to the same address: looking for the name
+    again takes the discovery, which is over by then."""
+    client = cast.socket_client
+    client.services.clear()
+    client.services.add(HostServiceInfo(client.host, client.port))
+
+
 def get_casts(names: Optional[List[str]] = None) -> List[pychromecast.Chromecast]:
     """
     Discover all available devices, optionally filtering them with list of specific device names
@@ -59,6 +68,7 @@ def get_casts(names: Optional[List[str]] = None) -> List[pychromecast.Chromecast
     try:
         for cast in casts:
             _wait_for_cast(cast, cast.cast_info.friendly_name)
+            _remember_address(cast)
     finally:
         browser.stop_discovery()
 

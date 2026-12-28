@@ -173,7 +173,9 @@ class FakeCast:
     """A device that plays what it is told, until the test says otherwise."""
 
     cc_name = "TV"
-    app_active = True
+    app_active = is_connected = True
+    other_app = False
+    losses = 0
 
     def __init__(self):
         self.loaded, self.seeks, self.killed = [], [], False
@@ -387,6 +389,24 @@ class TestPlayer(unittest.TestCase):
         self.assertEqual(self.player.playing.entry, a)
         self.cast.finish("CANCELLED")
         self.wait_end()
+        self.assertIsNone(self.error)
+
+    def test_goes_on_after_an_outage(self):
+        self.cast.prep_app = mock.Mock()
+        self.cast.ask_status = lambda callback: callback()
+        self.play(PlayQueue(entries(A, B)))
+        self.wait_loaded(A)
+        self.cast.at(7)
+        time.sleep(0.1)
+        with mock.patch("catt.queue_player.UNFINISHED", 1):
+            with mock.patch("catt.outage.STOPPED_WAIT", 0.1):
+                self.cast.media_status = self.cast.status(None, "UNKNOWN")
+                self.cast.app_active = False
+                self.cast.losses += 1
+                self.wait(self.cast.prep_app.mock_calls.__len__)
+                self.cast.app_active = True
+                self.wait_loaded(A, A)
+        self.assertEqual(self.cast.loaded[-1], (A, 7))
         self.assertIsNone(self.error)
 
     def test_does_not_wait_for_the_lyrics(self):

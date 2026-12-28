@@ -22,7 +22,13 @@ class Endings(unittest.TestCase):
             adjusted_current_time=1,
             duration=100,
         )
-        cst = SimpleNamespace(media_status=status, wait_for=lambda *a, **k: True)
+        cst = SimpleNamespace(
+            losses=0,
+            is_connected=True,
+            other_app=False,
+            media_status=status,
+            wait_for=lambda *a, **k: True,
+        )
         info = SimpleNamespace(video_title="t", duration=100)
         with (
             mock.patch.object(cli.resume_store, "save") as save,

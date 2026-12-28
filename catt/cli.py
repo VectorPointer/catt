@@ -41,6 +41,7 @@ from .error import FormatError
 from .http_server import serve_file
 from .lyrics import is_song
 from .mpris import MprisBridge
+from .outage import Outage
 from .playqueue import Entry
 from .playqueue import fetch_entries
 from .playqueue import MAX_ENTRIES
@@ -761,36 +762,43 @@ def _cast(
                 if hq_tracks:
                     media_info["tracks"] = hq_tracks
                     media_info["textTrackStyle"] = captions.TEXT_STYLE
-                cst.play_media_url(
-                    hq_stream.url,
-                    title=title or stream.video_title,
-                    content_type=HLS_CONTENT_TYPE,
-                    thumb=stream.video_thumbnail,
-                    current_time=None if hq_stream.live else seek_to or 0,
-                    stream_type="LIVE" if hq_stream.live else "BUFFERED",
-                    media_info=media_info,
-                )
             elif cst.info_type == "url":
                 content_id = remote_url or stream.video_url
-                cst.play_media_url(
-                    content_id,
-                    title=title or stream.video_title,
-                    content_type=(
-                        remote_stream.content_type(remote_url)
-                        if remote_url
-                        else stream.guessed_content_type
-                    ),
-                    subtitles=subs.url if subs else None,
-                    thumb=stream.video_thumbnail,
-                    current_time=seek_to,
-                    stream_type=getattr(stream, "stream_type", None),
-                    media_info=getattr(stream, "media_info", None),
-                )
             elif cst.info_type == "id":
                 content_id = stream.video_id
-                cst.play_media_id(stream.video_id, current_time=seek_to)
             else:
                 raise ValueError("Invalid or undefined info type")
+
+            def play(position):
+                if hq_stream:
+                    cst.play_media_url(
+                        content_id,
+                        title=title or stream.video_title,
+                        content_type=HLS_CONTENT_TYPE,
+                        thumb=stream.video_thumbnail,
+                        current_time=None if hq_stream.live else position or 0,
+                        stream_type="LIVE" if hq_stream.live else "BUFFERED",
+                        media_info=media_info,
+                    )
+                elif cst.info_type == "url":
+                    cst.play_media_url(
+                        content_id,
+                        title=title or stream.video_title,
+                        content_type=(
+                            remote_stream.content_type(remote_url)
+                            if remote_url
+                            else stream.guessed_content_type
+                        ),
+                        subtitles=subs.url if subs else None,
+                        thumb=stream.video_thumbnail,
+                        current_time=position,
+                        stream_type=getattr(stream, "stream_type", None),
+                        media_info=getattr(stream, "media_info", None),
+                    )
+                else:
+                    cst.play_media_id(content_id, current_time=position)
+
+            play(seek_to)
 
         if stream.is_local_file or (subs is not None and subs.local_subs):
             click.echo("Serving local file(s).")
@@ -821,6 +829,16 @@ def _cast(
             )
             if not mpris.start():
                 mpris = None
+
+            def cast_again(position):
+                # The app may have been closed.
+                cst.prep_app()
+                play(position)
+                if not _wait_until_playing(cst, content_id, WAIT_PLAY_TIMEOUT):
+                    raise CastError("The connection with the device was lost")
+                if published:
+                    published.settle(active_track)
+
             _track_position(
                 cst,
                 stream,
@@ -833,6 +851,7 @@ def _cast(
                 skipper,
                 tracks={"audio_track": audio_track, "subs_track": subs_track},
                 served=hq_stream,
+                cast_again=cast_again,
             )
         elif mark_watched:
             # Without -b catt exits right away: mark it before leaving.
@@ -951,6 +970,8 @@ def _cast_queue(
         resume=resume,
         show_lyrics=lyrics,
         crossfade=crossfade,
+        # It wasn't cast by mistake.
+        played=resume_store.MIN_PLAYED if saved else 0,
     )
     server = None
     if remote:
@@ -970,6 +991,8 @@ def _cast_queue(
 
 
 RESUME_SAVE_INTERVAL = 5
+# After losing the connection, a video that ends this far from its end was cut.
+UNFINISHED = 10
 SEGMENT_POLL_INTERVAL = 1
 
 
@@ -1028,11 +1051,12 @@ def _track_position(
     skipper=None,
     tracks=None,
     served=None,
+    cast_again=None,
 ):
     """Block until playback of our media stops, saving the position so it can be
     resumed, and skipping SponsorBlock segments. Returns when it ends, is
     stopped, or another video replaces it; raises CastError if it fails.
-    `served`: the HQStream it plays, if any."""
+    `served`: the HQStream it plays, if any. `cast_again(position)`: loads it."""
     title = title or stream.video_title
     position = start_position
     duration = stream.duration
@@ -1071,7 +1095,8 @@ def _track_position(
     def save():
         nonlocal position, duration
         status = cst.media_status
-        if _is_ours(status, content_id) and status.player_state in (
+        ours = trusted and _is_ours(status, content_id)
+        if ours and status.player_state in (
             "PLAYING",
             "PAUSED",
             "BUFFERING",
@@ -1082,16 +1107,41 @@ def _track_position(
             key, video_url, title, position, duration, hq=hq, tracks=tracks
         )
 
+    outage = Outage(cst)
+    trusted, paused = True, False
     try:
         timeout = RESUME_SAVE_INTERVAL
         while True:
-            stopped = cst.wait_for(["UNKNOWN", "IDLE"], timeout=timeout)
+            stopped = cst.wait_for(["UNKNOWN", "IDLE"], timeout=min(timeout, 1))
             superseded = _RUN["superseded_at"]
             if superseded and time.monotonic() - superseded > SUPERSEDE_GRACE:
                 # The newer cast never took over (it failed, or the device is
                 # gone): don't linger forever.
                 break
             status = cst.media_status
+            # Also if it raises.
+            trusted = False
+            verdict = outage.judge(
+                status,
+                _is_ours(status, content_id),
+                not duration or position < duration - UNFINISHED,
+                paused,
+            )
+            trusted = not verdict
+            if verdict == "reload" and cast_again:
+                click.echo(
+                    "Connected again, going on from {}.".format(
+                        human_time(int(position))
+                    )
+                )
+                cast_again(position)
+                continue
+            if verdict:
+                if superseded:
+                    break
+                time.sleep(0.3)
+                continue
+            paused = status.player_state == "PAUSED"
             if status.content_id and not _is_ours(status, content_id):
                 # Another video was cast over ours: keep our position and leave
                 # the device alone.

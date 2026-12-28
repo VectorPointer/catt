@@ -20,6 +20,7 @@ from .hq_stream import HLS_MEDIA_INFO
 from .hq_stream import HQStream
 from .joined import JoinedCast
 from .mpris import MprisBridge
+from .outage import Outage
 from .playqueue import RESTART_AFTER
 from .resume import resume_key
 from .stream_info import StreamInfo
@@ -55,6 +56,8 @@ FILL_BEFORE = 22
 END_MARGIN = 3
 # Seconds left of a song for its lyrics to matter less than having the next one.
 SWAP_FIRST = 45
+# After losing the connection, a video that ends this far from its end was cut.
+UNFINISHED = 10
 # Without news from the device this long after the end, take it as ended.
 OVERDUE = 15
 
@@ -311,7 +314,7 @@ class QueuePlayer:
 
     def __init__(self, cst, cast_info, queue, superseded, supersede_grace,
                  on_playing=None, ytdl_options=None, sb_actions=None, seek_to=None,
-                 resume=False, show_lyrics=False, crossfade=0):  # fmt: skip
+                 resume=False, show_lyrics=False, crossfade=0, played=0):  # fmt: skip
         # The videos are joined, so that there is no gap between them.
         self.cst = cst = JoinedCast(cst, crossfade)
         self.queue = queue
@@ -326,7 +329,8 @@ class QueuePlayer:
         # To resume it later with the same order.
         self._queue_id = "{:.3f}".format(time.time())
         self._saved_version = None
-        self._played = 0
+        # In seconds; not 0 if it is an older queue that goes on.
+        self._played = played
         self._show_lyrics = show_lyrics
         self._mode = captions.get_mode() if show_lyrics else None
         self._captions = captions.Captions(cst)
@@ -448,6 +452,10 @@ class QueuePlayer:
                 first = False
                 if outcome == "swap":
                     current, self._swap = self._swap, None
+                    continue
+                if outcome == "again":
+                    # The app may have been closed.
+                    self.cst.prep_app()
                     continue
                 current = self._move(outcome)
                 if current is None:
@@ -593,7 +601,8 @@ class QueuePlayer:
 
     def _play(self, prepared, first):
         """Cast a video and follow it. Returns how it ended: "finished", "next",
-        "previous", "jump", "wish" or "hurried" (go to that one), "failed", "stopped"
+        "previous", "jump", "wish" or "hurried" (go to that one), "swap" (its other
+        version), "again" (load it where it was), "failed", "stopped"
         (don't go on) or "quick" (it didn't start: better play its video while the
         lyrics are drawn)."""
         entry = self.queue.current
@@ -781,6 +790,8 @@ class QueuePlayer:
             )  # fmt: skip
 
         gone = 0
+        paused = False
+        outage = Outage(self.cst)
         outcome = None
         try:
             while True:
@@ -795,6 +806,22 @@ class QueuePlayer:
                 status = self.cst.media_status
                 state = status.player_state
                 ours = status.content_id == content_id
+                unfinished = not duration or position < duration - UNFINISHED
+                verdict = outage.judge(status, ours, unfinished, paused)
+                if verdict == "reload":
+                    click.echo(
+                        "Connected again, going on from {}.".format(
+                            human_time(int(position))
+                        )
+                    )
+                    self._swap_position = position
+                    return "again"
+                if verdict:
+                    if self._superseded():
+                        save()
+                        return "stopped"
+                    last_check = now
+                    continue
                 if status.content_id and not ours:
                     # Another video was cast over ours.
                     save()
@@ -825,6 +852,7 @@ class QueuePlayer:
                 if now - seeked_at > 1 and status.adjusted_current_time is not None:
                     position = status.adjusted_current_time
                 duration = status.duration or duration
+                paused = state == "PAUSED"
                 command, self._command = self._command, None
                 if command == "previous" and (
                     position > RESTART_AFTER + self._intro_end(prepared)
