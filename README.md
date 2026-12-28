@@ -51,8 +51,11 @@ are kept, and they can't be resumed.
 
 If yt-dlp doesn't know the page, catt looks in it for a video: the one it
 declares to search engines or social networks, its `<video>` tags, its player's
-scripts or an embedded player. It doesn't run the page's JavaScript, so videos
-that only appear after pressing play may not be found. When a page declares a
+scripts or an embedded player. If there is none, and a Chromium-based browser is
+installed (Brave, Chromium, Chrome...; or set `CATT_BROWSER`), it opens the page
+in it without a window for up to 20 seconds, plays it and casts what it loads.
+That browser has an empty profile, deleted afterwards: it doesn't use your
+cookies or sessions. When a page declares a
 better version of the same video, that one is used. Videos protected with DRM
 can't be cast.
 

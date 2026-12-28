@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import configparser
 import random
+import re
 import signal
 import sys
 import threading
@@ -49,6 +50,7 @@ from .playqueue import PlayQueue
 from .queue_player import QueuePlayer
 from .remote_stream import RemoteStream
 from . import remote_stream
+from . import browser
 from . import captions
 from . import instances
 from . import resume as resume_store
@@ -431,26 +433,44 @@ def _search_page(settings, url, options, error):
     """Look in a page that yt-dlp doesn't support for a video that it does."""
     click.echo("Looking for a video in the page...")
     title, found = remote_stream.find_media(url)
-    options = dict(options)
-    # The site may only serve it to its own pages.
-    options["ytdl_options"] = {
-        "quiet": True,
-        "no_warnings": True,
-        "logger": _NoLogger(),
-        **dict(options["ytdl_options"] or {}),
-        "http_headers": {"Referer": url},
-    }
-    for candidate in found:
+    result = _first_that_works(settings, options, [(u, url) for u in found])
+    if not result and _worth_a_browser(url):
+        click.echo("Opening the page in a hidden browser...")
+        title, found = browser.find_playing(url)
+        result = _first_that_works(settings, options, found)
+    if not result:
+        raise error
+    return (title, *result)
+
+
+def _first_that_works(settings, options, candidates):
+    for candidate, referer in candidates:
+        ytdl_options = {
+            "quiet": True,
+            "no_warnings": True,
+            "logger": _NoLogger(),
+            **dict(options["ytdl_options"] or {}),
+            # The site may only serve it to its own pages.
+            "http_headers": {
+                "Referer": referer,
+                "User-Agent": remote_stream.USER_AGENT,
+            },
+        }
         try:
-            return (
-                title,
-                *setup_cast(
-                    settings["selected_device"], video_url=candidate, **options
-                ),
+            return setup_cast(
+                settings["selected_device"],
+                video_url=candidate,
+                **{**options, "ytdl_options": ytdl_options},
             )
         except (ExtractionError, FormatError):
             continue
-    raise error
+    return None
+
+
+def _worth_a_browser(url):
+    # yt-dlp knows YouTube better than anyone: if it can't, the video isn't available.
+    host = urlparse(url).hostname or ""
+    return not re.search(r"(^|\.)(youtube\.com|youtu\.be)$", host)
 
 
 class _NoLogger:
