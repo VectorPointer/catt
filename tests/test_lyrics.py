@@ -84,6 +84,19 @@ class TestFind(unittest.TestCase):
         self.assertEqual(found.lines[0], (1, 3.5, "First line", []))
         self.assertEqual(found.lines[-1][:3], (25, 30, "Chorus"))
 
+    def test_the_times_that_most_agree_on(self):
+        late = "[00:02.00]First line\n[00:04.50]Second line\n[00:21.00]Chorus"
+        near = "[00:01.10]First line\n[00:03.60]Second line\n[00:20.10]Chorus"
+        other = "[00:07.00]Something else"
+        found = self.find(
+            result(syncedLyrics=late), result(syncedLyrics=other), result(),
+            result(syncedLyrics=near),
+        )  # fmt: skip
+        self.assertEqual(found.lines[0][0], 1)
+        # With no agreement, the first one.
+        found = self.find(result(syncedLyrics=late), result())
+        self.assertEqual(found.lines[0][0], 2)
+
     def test_other_songs_are_rejected(self):
         self.assertIsNone(self.find(result(trackName="Another")))
         self.assertIsNone(self.find(result(artistName="Nobody")))

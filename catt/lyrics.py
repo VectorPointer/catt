@@ -12,6 +12,7 @@ import colorsys
 import math
 import os
 import re
+import statistics
 import subprocess
 import time
 import unicodedata
@@ -30,6 +31,8 @@ ATTEMPTS = 3
 MAX_WAIT = 5
 # Lyrics are timed for one recording: another one is out of sync, or worse.
 MAX_DURATION_DIFF = 3
+# Between the times of two lyrics (seconds) for them to agree.
+SAME_TIMES = 0.4
 # Longer than this it is a full album, a concert or a mix.
 MAX_SONG = 15 * 60
 
@@ -184,6 +187,31 @@ def _search(params):
     return resp.json()
 
 
+def _difference(lines, others):
+    """Seconds between the times that two lyrics give to the same lines, or None if
+    they aren't the same lyrics."""
+    starts = [{}, {}]
+    for known, some in zip(starts, (lines, others)):
+        for start, _, text, _ in some:
+            if _norm(text):
+                known.setdefault(_norm(text), start)
+    shared = starts[0].keys() & starts[1].keys()
+    if len(shared) < max(map(len, starts)) / 2 or not shared:
+        return None
+    return statistics.median(abs(starts[0][t] - starts[1][t]) for t in shared)
+
+
+def _most_agreed(found):
+    """Sort (result, lines) by how many of the others give the same times: anyone can
+    add lyrics, and some are a second off. The same order for those as agreed."""
+
+    def votes(lines):
+        differences = [_difference(lines, others) for _, others in found]
+        return sum(d is not None and d <= SAME_TIMES for d in differences)
+
+    return sorted(found, key=lambda pair: -votes(pair[1]))
+
+
 def find(info, duration, cuts=()):
     """The lyrics of a video's song, or None.
 
@@ -219,8 +247,10 @@ def find(info, duration, cuts=()):
             near = [
                 r for r in timed if abs(r["duration"] - length) <= MAX_DURATION_DIFF
             ]
-            for result in sorted(near, key=lambda r: abs(r["duration"] - length)):
-                lines = move(parse_lrc(result["syncedLyrics"], length))
+            near.sort(key=lambda r: abs(r["duration"] - length))
+            near = [(r, parse_lrc(r["syncedLyrics"], length)) for r in near]
+            for result, lines in _most_agreed(near):
+                lines = move(lines)
                 if any(line[2] for line in lines):
                     return Lyrics(
                         lines, True, result["trackName"], result["artistName"]
