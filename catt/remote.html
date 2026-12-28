@@ -213,7 +213,7 @@ details.card .chips { margin-top: 10px; }
 const TEXTS = {
   en: {
     position: "Position", previous: "Previous", next: "Next", play: "Play", pause: "Pause", volume: "Volume",
-    lyrics: "Lyrics", mode_auto: "Auto", mode_under: "Subtitles", mode_karaoke: "Karaoke", mode_off: "Off",
+    lyrics: "Lyrics", mode_auto: "Video", mode_under: "Subtitles", mode_karaoke: "Karaoke",
     queue: "Up next", add: "Add", cancel: "Close", search: "Search", shuffle: "Shuffle", clear: "Clear",
     sure: "Clear?", nothing_next: "Nothing else in the queue. Add something from the other tab.",
     count: n => n === 1 ? "1 video" : n + " videos", earlier: n => "Played (" + n + ")",
@@ -241,7 +241,7 @@ const TEXTS = {
   },
   es: {
     position: "Posición", previous: "Anterior", next: "Siguiente", play: "Reproducir", pause: "Pausar", volume: "Volumen",
-    lyrics: "Letra", mode_auto: "Auto", mode_under: "Subtítulos", mode_karaoke: "Karaoke", mode_off: "No",
+    lyrics: "Letra", mode_auto: "Vídeo", mode_under: "Subtítulos", mode_karaoke: "Karaoke",
     queue: "A continuación", add: "Añadir", cancel: "Cerrar", search: "Buscar", shuffle: "Mezclar", clear: "Vaciar",
     sure: "¿Vaciar?", nothing_next: "No hay nada más en la cola. Añade algo desde la otra pestaña.",
     count: n => n === 1 ? "1 vídeo" : n + " vídeos", earlier: n => "Anteriores (" + n + ")",
@@ -483,7 +483,8 @@ $("volume").oninput = () => {
     act("volume", {level: $("volume").value / 100});
   }, Math.max(0, 250 - (performance.now() - volumeSent)));
 };
-for (const mode of ["auto", "under", "karaoke", "off"]) {
+// auto: the video, or the lyrics if it is just a picture.
+for (const mode of ["auto", "under", "karaoke"]) {
   const b = make("button", "chip", T["mode_" + mode]);
   b.dataset.mode = mode;
   b.onclick = () => { state.lyrics = mode; draw(); act("lyrics", {mode}); };
