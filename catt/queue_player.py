@@ -23,6 +23,7 @@ from .mpris import MprisBridge
 from .playqueue import RESTART_AFTER
 from .resume import resume_key
 from .stream_info import StreamInfo
+from .util import echo_thumbnail
 from .util import echo_warning
 from .util import human_time
 
@@ -466,6 +467,7 @@ class QueuePlayer:
             if len(self.queue.entries) > 1:
                 description = ": " + hq.description if hq else ""
                 click.echo("Queue {}{}.".format(self.queue.position, description))
+            echo_thumbnail(stream.video_thumbnail)
             click.echo(
                 'Playing "{}" on "{}"...'.format(stream.video_title, self.cst.cc_name)
             )

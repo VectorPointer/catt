@@ -1,5 +1,6 @@
 import ipaddress
 import json
+import os
 import socket
 import tempfile
 import time
@@ -16,6 +17,12 @@ def echo_warning(msg):
 
 def echo_json(data_dict):
     click.echo(json.dumps(data_dict, indent=4, default=str))
+
+
+def echo_thumbnail(url):
+    """For scripts that show what is being cast, if they ask for it."""
+    if url and os.environ.get("CATT_SHOW_THUMBNAIL"):
+        click.echo("Thumbnail: {}".format(url))
 
 
 def echo_status(status):

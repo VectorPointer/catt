@@ -55,6 +55,7 @@ from .resume import resume_key
 from .subs_info import SubsInfo
 from .util import echo_json
 from .util import echo_status
+from .util import echo_thumbnail
 from .util import echo_warning
 from .util import human_time
 from .util import hunt_subtitles
@@ -625,6 +626,7 @@ def _cast(
                     )
 
             click.echo("Casting {} file {}...".format(local_or_remote, video_url))
+            echo_thumbnail(stream.video_thumbnail)
             click.echo(
                 '{} "{}" on "{}"...'.format(
                     "Showing" if media_is_image else "Playing",
