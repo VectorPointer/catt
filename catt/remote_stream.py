@@ -296,7 +296,9 @@ def media_in(page, base):
     # In the scripts of its player.
     plain = html.unescape(page).replace("\\/", "/").replace("\\u002F", "/")
     scripts = re.findall(
-        r"""https?://[^\s"'<>\\]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]*)?""", plain
+        # The whole path: some have more after an extension (x.mp4.csmil/y.m3u8).
+        r"""https?://[^\s"'<>\\?]+\.(?:m3u8|mp4)(?![\w./,-])(?:\?[^\s"'<>\\]*)?""",
+        plain,
     )
     result = []
     for url in [*(u for u in declared if _is_file(u)), *scripts, *declared, *embedded]:
@@ -308,6 +310,16 @@ def media_in(page, base):
         ):
             result.append(url)
     return result[:MAX_FOUND]
+
+
+def _front_video(page, url):
+    """The page of the video that a site's front page starts playing, if known."""
+    host = urlparse(url).hostname or ""
+    if host in ("abcnews.com", "www.abcnews.com"):
+        match = re.search(r'"videoPlaylist":\[(\d+)', page)
+        if match and "/video/" not in urlparse(url).path:
+            return "https://abcnews.com/video/{}/".format(match[1])
+    return None
 
 
 def find_media(url):
@@ -326,6 +338,9 @@ def find_media(url):
             base = resp.url
     except (requests.RequestException, OSError):
         return None, []
+    front = _front_video(page, base)
+    if front:
+        return find_media(front)
     title = None
     for tag in re.findall(r"<meta\b[^>]*>", page, re.I):
         attributes = _attributes(tag)

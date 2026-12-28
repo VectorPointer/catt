@@ -103,6 +103,10 @@ class MediaIn(unittest.TestCase):
         page = r'<script>x = {"u": "https:\/\/cdn.test\/a.m3u8?t=1"}</script>'
         self.assertEqual(media_in(page, BASE), ["https://cdn.test/a.m3u8?t=1"])
 
+    def test_extension_in_the_middle(self):
+        url = "https://cdn.test/a_,500,800,.mp4.csmil/master.m3u8"
+        self.assertEqual(media_in('<script>x="%s"</script>' % url, BASE), [url])
+
     def test_images_are_not_videos(self):
         page = '<meta property="og:video" content="/favicon.ico">'
         self.assertEqual(media_in(page, BASE), [])
