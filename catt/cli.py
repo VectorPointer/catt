@@ -1193,7 +1193,13 @@ def resume(
 
 @cli.command(short_help="Choose how `cast --lyrics` shows the lyrics of songs.")
 @click.argument("mode", required=False, type=click.Choice(captions.MODES))
-def lyrics(mode):
+@click.option(
+    "--delay",
+    metavar="SECONDS",
+    help="Show those of the song being cast that much later than now, or before if "
+    "it is negative (--delay=-0.5). 0 goes back to how they were. Kept for that video.",
+)
+def lyrics(mode, delay):
     """Without MODE, print the current one. It applies at once to a song being cast.
 
     \b
@@ -1204,7 +1210,17 @@ def lyrics(mode):
     """
     if mode:
         captions.set_mode(mode)
-    else:
+    if delay is not None:
+        try:
+            change = float(delay)
+        except ValueError:
+            raise CliError("{} is not a number of seconds".format(delay))
+        video_id = captions.published().get("video_id")
+        if not video_id:
+            raise CliError("No song is being cast")
+        total = change and captions.get_delay(video_id) + change
+        click.echo("{:+.2f} s".format(captions.set_delay(video_id, total)))
+    elif not mode:
         click.echo(captions.get_mode())
 
 

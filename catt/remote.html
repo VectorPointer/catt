@@ -156,6 +156,7 @@ details.card .chips { margin-top: 10px; }
     <div class="volume"><svg><use href="#i-volume"/></svg><input type="range" id="volume" min="0" max="100" step="1" value="0" data-label="volume"></div>
     <div class="lyrics chips" id="lyrics"><span class="dim" data-text="lyrics"></span></div>
     <div class="note dim" id="no-lyrics" hidden></div>
+    <div class="subtitles" id="delay" hidden><span class="dim" data-text="delay"></span><button class="chip" id="sooner" data-text="sooner"></button><span id="delay-value"></span><button class="chip" id="later" data-text="later"></button></div>
     <label class="subtitles" id="subtitles" hidden><span class="dim" data-text="subtitles"></span><select id="subtitle"></select></label>
   </header>
 
@@ -235,6 +236,7 @@ const TEXTS = {
     adding: "Adding…", read: n => n === 1 ? "1 song read" : n + " songs read",
     trust_title: "Remove the security warning", trust_get: "Download the certificate",
     trust_help: "The connection is encrypted, but the browser doesn't know this computer. Download its certificate and install it from the phone's settings: search for \u201cCA certificate\u201d. It is only valid for this page.",
+    delay: "Timing", sooner: "Sooner", later: "Later",
     lyrics_none: "No lyrics found for this song. The mode is kept for the others.",
     lyrics_searching: "Looking for the lyrics…", lyrics_failed: "The lyrics database didn't answer for this song.", lyrics_not_song: "This one is not a song.",
     lyrics_plain: "Nobody has timed the lyrics of this song: no karaoke or subtitles.",
@@ -263,6 +265,7 @@ const TEXTS = {
     adding: "Añadiendo…", read: n => n === 1 ? "1 canción leída" : n + " canciones leídas",
     trust_title: "Quitar el aviso de seguridad", trust_get: "Descargar el certificado",
     trust_help: "La conexión va cifrada, pero el navegador no conoce este PC. Descarga su certificado e instálalo desde los ajustes del móvil: busca «certificado de CA». Solo sirve para esta página.",
+    delay: "Ajuste", sooner: "Antes", later: "Después",
     lyrics_none: "No se ha encontrado letra para esta canción. El modo se mantiene para las demás.",
     lyrics_searching: "Buscando la letra…", lyrics_failed: "La base de datos de letras no ha respondido para esta canción.", lyrics_not_song: "Esto no es una canción.",
     lyrics_plain: "Nadie ha puesto tiempos a la letra de esta canción: sin karaoke ni subtítulos.",
@@ -407,7 +410,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 // --- the player ---
-const held = {seek: 0, volume: 0, subtitle: 0};  // until when what the user chose is shown
+const held = {seek: 0, volume: 0, subtitle: 0, delay: 0};  // until when what the user chose is shown
 function setRange(input, value) {
   input.value = value;
   input.style.setProperty("--at", (input.max > 0 ? 100 * input.value / input.max : 0) + "%");
@@ -451,6 +454,9 @@ function draw() {
     b.disabled = ["none", "failed", "not_song", "plain"].includes(none) && b.dataset.mode === "karaoke";
   }
   drawSubtitles();
+  $("delay").hidden = found !== "synced" || (state.lyrics !== "karaoke" && !state.subtitles.some(t => t.lyrics));
+  if (performance.now() > held.delay) delay = state.lyrics_delay;
+  $("delay-value").textContent = (delay > 0 ? "+" : "") + delay.toLocaleString(undefined, {minimumFractionDigits: 2}) + " s";
   $("no-lyrics").textContent = T["lyrics_" + none] || "";
   $("no-lyrics").hidden = !$("no-lyrics").textContent;
   const list = state.import;
@@ -512,6 +518,16 @@ $("volume").oninput = () => {
     act("volume", {level: $("volume").value / 100});
   }, Math.max(0, 250 - (performance.now() - volumeSent)));
 };
+// How much later the lyrics are shown: it takes a few seconds to be seen.
+let delay = 0;
+function changeDelay(seconds) {
+  delay += seconds;
+  held.delay = performance.now() + 4000;
+  draw();
+  act("delay", {key: current, seconds: delay});
+}
+$("sooner").onclick = () => changeDelay(-0.25);
+$("later").onclick = () => changeDelay(0.25);
 // auto: the video, or the lyrics if it is just a picture.
 for (const mode of ["auto", "karaoke"]) {
   const b = make("button", "chip", T["mode_" + mode]);

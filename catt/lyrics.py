@@ -139,6 +139,17 @@ class Lyrics:
     def kind(self):
         return "synced" if self.synced else "plain"
 
+    def delayed(self, seconds, duration):
+        """The same ones, that many seconds later (or before)."""
+        if not seconds or not self.synced:
+            return self
+        lines = [
+            (max(0, start + seconds), min(duration, end + seconds), text, words)
+            for start, end, text, words in self.lines
+        ]
+        lines = [line for line in lines if line[1] > line[0]]
+        return Lyrics(lines, True, self.title, self.artist)
+
 
 _TIME = r"(\d+):(\d+(?:[.:]\d+)?)"
 

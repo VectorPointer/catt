@@ -32,6 +32,8 @@ START_TIMEOUT = 30
 # one, the device still reports that one's end for a moment.
 IDLE_GRACE = 2
 POLL_INTERVAL = 0.3
+# For the delay of the lyrics not to be changing any more.
+DELAY_SETTLES = 1.2
 # For a change of the lyrics mode to be applied.
 MODE_WAIT = 0.7
 SAVE_INTERVAL = 5
@@ -67,6 +69,8 @@ class Prepared(threading.Thread):
         self.port = None
         self.tracks = []
         self.lyrics = None
+        # Of the lyrics, as they are shown now (see captions.get_delay).
+        self.delay = 0.0
         # Whether it is a song, and it has a video: None if not known.
         self.is_song = self.has_video = None
         self.lyrics_failed = False
@@ -132,6 +136,7 @@ class Prepared(threading.Thread):
         if formats and not self._cancelled:
             if not base and self._mode:
                 self._find_lyrics()
+            self.delay = captions.get_delay(self.stream.video_id)
             hq = self._start_stream(formats)
             with self._lock:
                 if self._cancelled:
@@ -176,7 +181,7 @@ class Prepared(threading.Thread):
         if self.wants_full_screen(self._mode) and not self.quick:
             video, audio = formats
             hq = lyrics.LyricsStream(
-                self.lyrics,
+                self.lyrics.delayed(self.delay, stream.duration),
                 stream.info,
                 audio,
                 stream.local_ip,
@@ -222,10 +227,20 @@ class Prepared(threading.Thread):
 
     def _add_lyrics(self, hq):
         if self.lyrics and self.lyrics.synced:
-            url = hq.add_file("lyrics.vtt", lyrics.to_vtt(self.lyrics))
+            url = self._write_lyrics(hq)
             self.tracks.append(
                 captions.text_track(captions.LYRICS_TRACK, url, "Lyrics")
             )
+
+    def _write_lyrics(self, hq):
+        delayed = self.lyrics.delayed(self.delay, self.stream.duration)
+        return hq.add_file("lyrics.vtt", lyrics.to_vtt(delayed))
+
+    def set_delay(self, seconds):
+        """Of the lyrics track: those already drawn can't be changed."""
+        self.delay = seconds
+        if self.has_lyrics_track:
+            self._write_lyrics(self.hq)
 
     @property
     def lyrics_kind(self):
@@ -317,6 +332,10 @@ class QueuePlayer:
         self._swap_position = None
         self._swap_given = False
         # A video that the device already had when the mode changed.
+        # The delay of the lyrics that is wanted, and since when; and the last one
+        # that was applied by drawing them again, with its video.
+        self._delay = None, 0
+        self._delayed = None
         self._outdated = None
         self._listener = _LoadListener()
         cst.add_media_listener(self._listener)
@@ -622,6 +641,7 @@ class QueuePlayer:
             prepared.lyrics_kind,
             prepared.full_screen,
             lyrics_track=lyrics_track,
+            video_id=prepared.stream.video_id,
         )
         return lyrics_track
 
@@ -793,6 +813,7 @@ class QueuePlayer:
                     self._join_next()
                 if self._show_lyrics:
                     self._check_mode(prepared)
+                    self._check_delay(prepared)
                     # Loading it while paused would resume playback.
                     if state == "PLAYING" and self._swap_ready(prepared):
                         self._swap_position = position
@@ -874,6 +895,31 @@ class QueuePlayer:
         elif not prepared.full_screen:
             self._captions.show_lyrics(mode == "under")
 
+    def _check_delay(self, prepared):
+        """Apply a change of the delay of the lyrics while a video plays."""
+        if not prepared.lyrics or not prepared.lyrics.synced:
+            return
+        wanted = captions.get_delay(prepared.stream.video_id)
+        now = time.monotonic()
+        if wanted != self._delay[0]:
+            self._delay = wanted, now
+        if wanted == prepared.delay or now - self._delay[1] < DELAY_SETTLES:
+            # Or it may still be changing.
+            return
+        if not prepared.full_screen:
+            prepared.set_delay(wanted)
+            self.cst.forget_lyrics(prepared)
+            return
+        if self._delayed == (prepared, wanted) or self._hurried:
+            # Already on its way, or it could not be done.
+            return
+        if self._swap and self.cst.has(self._swap):
+            return
+        self._delayed = prepared, wanted
+        self._drop_swap()
+        entry = self.queue.current
+        self._swap = self._prepare(lambda: entry, prepared)
+
     def _drop_swap(self):
         swap, self._swap = self._swap, None
         self._swap_given = False
@@ -912,7 +958,9 @@ class QueuePlayer:
             swap.stop()
             self._swap = None
             return False
-        if swap.full_screen == prepared.full_screen:
+        if swap.full_screen == prepared.full_screen and (
+            not swap.full_screen or swap.delay == prepared.delay
+        ):
             if prepared.quick and swap.is_song and not prepared.has_lyrics_track:
                 prepared.adopt_lyrics(swap)
                 self.cst.forget_lyrics(prepared)

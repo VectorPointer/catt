@@ -194,6 +194,18 @@ class TestRemote(unittest.TestCase):
         )
         self.assertEqual(self.ask("/api/subtitle", {"id": 3}).status_code, 409)
 
+    def test_delay_of_the_lyrics(self):
+        with mock.patch("catt.captions.resume.state_dir", lambda: self.folder):
+            key = self.queue.current.key
+            self.assertEqual(self.do("delay", key=key, seconds=0.5), {"delay": 0.5})
+            self.assertEqual(self.do("delay", key=key, seconds=-900), {"delay": -60})
+            state = self.ask("/api/state").json()
+            self.assertEqual(state["lyrics_delay"], -60)
+            self.assertEqual(self.do("delay", key=key, seconds=0), {"delay": 0})
+            body = '{"key": 1, "seconds": NaN}'
+            answer = self.ask("/api/delay", body=body)
+            self.assertGreaterEqual(answer.status_code, 400)
+
     def test_changes(self):
         a, b, c, d = self.queue.entries
         self.do("move", key=d.key, before=b.key)

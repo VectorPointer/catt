@@ -221,6 +221,8 @@ class FakePrepared:
     made = 0
     hq = None
     is_song = has_lyrics_track = drawing = quick = False
+    lyrics = None
+    delays = {}
 
     def __init__(self, get_entry, *args):
         self.get_entry, self.entry, self.error = get_entry, None, None
@@ -234,6 +236,10 @@ class FakePrepared:
         self.segments = []
         self.ready = threading.Event()
         self.complete = True
+        self.delay = 0
+
+    def set_delay(self, seconds):
+        self.delay = seconds
 
     def start(self):
         self.entry = self.get_entry()
@@ -241,6 +247,7 @@ class FakePrepared:
             vid = self.entry.video_id
             if vid in self.broken:
                 self.error = "unavailable"
+            self.delay = self.delays.get(vid, 0)
             self.segments = [Segment(*s) for s in self.segments_of.get(vid, ())]
             self.stream = SimpleNamespace(
                 video_url=vid, video_title=vid[0], video_id=vid, port=1, start_time=None,
@@ -262,6 +269,7 @@ class TestPlayer(unittest.TestCase):
     def setUp(self):
         FakePrepared.broken, FakePrepared.segments_of = (), {}
         FakePrepared.stopped, FakePrepared.made = [], 0
+        FakePrepared.lyrics, FakePrepared.delays = None, {}
         self.captions = mock.Mock()
         self.mode = "auto"
         self.store = mock.Mock()
@@ -272,6 +280,8 @@ class TestPlayer(unittest.TestCase):
             ("resume_store", self.store),
             ("captions.Captions", lambda cst: self.captions),
             ("captions.get_mode", lambda: self.mode),
+            ("captions.get_delay", lambda vid: FakePrepared.delays.get(vid, 0)),
+            ("DELAY_SETTLES", 0.1),
             ("POLL_INTERVAL", 0.01),
             ("IDLE_GRACE", 0.1),
         ):
@@ -523,6 +533,36 @@ class TestPlayer(unittest.TestCase):
         self.cast.finish()
         self.wait_loaded(A, A, B)
         self.assertTrue(self.player._playing.full_screen)
+
+    def test_delaying_the_lyrics(self):
+        FakePrepared.lyrics = SimpleNamespace(synced=True)
+        self.play(PlayQueue(entries(A, B)), show_lyrics=True)
+        self.wait_loaded(A)
+        # As subtitles: only written again.
+        FakePrepared.delays[A] = 0.5
+        self.wait(lambda: self.player._playing.delay == 0.5)
+        self.assertEqual(self.cast.loaded, [(A, 0)])
+        # Drawn: another version, once.
+        self.mode = "karaoke"
+        self.wait_loaded(A, A)
+        self.cast.at(4)
+        FakePrepared.delays[A] = -1
+        self.wait_loaded(A, A, A)
+        self.assertEqual(self.player._playing.delay, -1)
+        time.sleep(0.3)
+        self.assertEqual(self.cast.loaded[2:], [(A, 4)])
+
+    def test_a_delay_that_fails_is_not_tried_forever(self):
+        FakePrepared.lyrics = SimpleNamespace(synced=True)
+        self.mode = "karaoke"
+        self.play(PlayQueue(entries(A, B)), show_lyrics=True)
+        self.wait_loaded(A)
+        made = FakePrepared.made
+        FakePrepared.broken = (A,)
+        FakePrepared.delays[A] = 1
+        time.sleep(0.6)
+        self.assertLessEqual(FakePrepared.made - made, 2)
+        self.assertEqual(self.cast.loaded, [(A, 0)])
 
     def test_resumes_only_the_first(self):
         self.store.get_position.return_value = 7

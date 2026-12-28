@@ -21,6 +21,9 @@ from . import resume
 MODES = ("auto", "under", "karaoke", "off")
 DEFAULT_MODE = "auto"
 
+# Of the lyrics, by hand (seconds).
+MAX_DELAY = 60
+
 LYRICS_TRACK = 1000
 SETTLE_TIME = 5
 TEXT_STYLE = {
@@ -45,6 +48,33 @@ def get_mode():
 
 def set_mode(mode):
     _replace(_mode_path(), mode + "\n")
+
+
+def _delays_path():
+    return resume.state_dir() / "lyrics-delays.json"
+
+
+def _delays():
+    try:
+        known = json.loads(_delays_path().read_text())
+        return {str(k): float(v) for k, v in known.items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def get_delay(video_id):
+    """Seconds that the user wants the lyrics of a video to come later."""
+    return _delays().get(video_id, 0.0) if video_id else 0.0
+
+
+def set_delay(video_id, seconds):
+    delays = _delays()
+    delays.pop(video_id, None)
+    seconds = round(max(-MAX_DELAY, min(MAX_DELAY, seconds)), 2)
+    if seconds:
+        delays[video_id] = seconds
+    _replace(_delays_path(), json.dumps(delays))
+    return seconds
 
 
 def _replace(path, text):
@@ -80,6 +110,16 @@ def info_path():
     return instances.runtime_dir() / "now-playing.json"
 
 
+def published():
+    """What is being cast now by any catt, or {}."""
+    try:
+        info = json.loads(info_path().read_text())
+        os.kill(info["pid"], 0)
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    return info
+
+
 class Captions:
     """Publishes the captions of the video being cast, and switches them."""
 
@@ -92,7 +132,7 @@ class Captions:
         cst.add_media_listener(self)
 
     def show(self, content_id, tracks=(), lyrics=None, full_screen=False,
-             lyrics_track=None):  # fmt: skip
+             lyrics_track=None, video_id=None):  # fmt: skip
         """`lyrics`: "synced", "plain", "none" (not found), "failed" (it
         could not be known), "searching" or None (not a song).
         `lyrics_track`: which of the tracks are the lyrics."""
@@ -101,6 +141,7 @@ class Captions:
         self._info = {
             "pid": os.getpid(),
             "device": self._cst.cc_name,
+            "video_id": video_id,
             "lyrics": lyrics,
             "full_screen": full_screen,
             "lyrics_track": lyrics_track,

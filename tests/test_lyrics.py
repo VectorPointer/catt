@@ -97,6 +97,15 @@ class TestFind(unittest.TestCase):
         found = self.find(result(syncedLyrics=late), result())
         self.assertEqual(found.lines[0][0], 2)
 
+    def test_delayed(self):
+        found = self.find(result())
+        self.assertIs(found.delayed(0, 30), found)
+        self.assertEqual(found.delayed(0.5, 30).lines[0][:2], (1.5, 4))
+        self.assertEqual(found.delayed(0.5, 30).lines[-1][:2], (25.5, 30))
+        # What would be before the start is left out.
+        self.assertEqual(found.delayed(-3, 30).lines[0][:2], (0, 0.5))
+        self.assertEqual(found.lines[0][:2], (1, 3.5))
+
     def test_other_songs_are_rejected(self):
         self.assertIsNone(self.find(result(trackName="Another")))
         self.assertIsNone(self.find(result(artistName="Nobody")))

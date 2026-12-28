@@ -7,6 +7,7 @@ send) and then in a header (so other websites can't make requests in its name).
 
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -238,6 +239,7 @@ class Remote:
             "lyrics": captions.get_mode(),
             # Of the current one: synced, plain, none, failed or None (not a song).
             "lyrics_found": playing and playing.lyrics_kind,
+            "lyrics_delay": captions.get_delay(current.video_id),
             "subtitles": [
                 {**track, "lyrics": track["id"] == lyrics} for track in tracks
             ],
@@ -277,6 +279,14 @@ class Remote:
         if data["mode"] not in captions.MODES:
             raise ValueError("mode")
         captions.set_mode(data["mode"])
+
+    def do_delay(self, data):
+        """Of the lyrics of the current one, in seconds."""
+        seconds = float(data["seconds"])
+        if not math.isfinite(seconds):
+            raise ValueError("seconds")
+        entry = self._entry(data["key"])
+        return {"delay": captions.set_delay(entry.video_id, seconds)}
 
     def do_subtitle(self, data):
         track = data["id"]
