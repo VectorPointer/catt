@@ -7,10 +7,13 @@ import time
 import click
 import requests
 
+from . import captions
+from . import lyrics
 from . import resume as resume_store
 from . import sponsorblock
 from .error import CastError
 from .error import CattUserError
+from .error import FormatError
 from .hq_stream import FULL_REMUX_WAIT
 from .hq_stream import HLS_CONTENT_TYPE
 from .hq_stream import HLS_MEDIA_INFO
@@ -44,10 +47,21 @@ OVERDUE = 15
 class Prepared(threading.Thread):
     """Gets a video ready to be cast, in the background."""
 
-    def __init__(self, get_entry, cast_info, ytdl_options, sb_actions, used_ports=()):
+    def __init__(self, get_entry, cast_info, ytdl_options, sb_actions, used_ports=(),
+                 lyrics_mode=None, base=None):  # fmt: skip
+        """`lyrics_mode`: how to show the lyrics (see captions.py), or None not to
+        look for them. `base`: the same video already prepared, in another mode."""
         super().__init__(daemon=True)
         self.entry = None
         self.stream = None
+        self.port = None
+        self.tracks = []
+        self.lyrics = None
+        # Whether it is a song, and it has a video: None if not known.
+        self.is_song = self.has_video = None
+        self.full_screen = False
+        self._mode = lyrics_mode
+        self._base = base
         self.hq = None
         self.segments = []
         self.error = None
@@ -72,15 +86,24 @@ class Prepared(threading.Thread):
             self.hq.wait_for_ffmpeg()
 
     def _prepare(self):
-        self.stream = StreamInfo(
-            self.entry.url, cast_info=self._cast_info, ytdl_options=self._ytdl_options
-        )
+        base = self._base
+        if base:
+            self.stream, self.segments = base.stream, base.segments
+            self.lyrics, self.is_song = base.lyrics, base.is_song
+            self.has_video = base.has_video
+        else:
+            self.stream = StreamInfo(
+                self.entry.url,
+                cast_info=self._cast_info,
+                ytdl_options=self._ytdl_options,
+            )
         if not self.stream.local_ip:
             raise CattUserError("Local IP-address could not be determined")
-        while self.stream.port in self._used_ports:
+        self.port = self.stream.port
+        while self.port in self._used_ports:
             # Another video of the queue is being served there.
-            self.stream.port = random.randrange(45000, 47000)
-        if self._sb_actions and self.stream.video_id:
+            self.port = random.randrange(45000, 47000)
+        if not base and self._sb_actions and self.stream.video_id:
             try:
                 self.segments = sponsorblock.fetch_segments(
                     self.stream.video_id, self._sb_actions
@@ -89,18 +112,95 @@ class Prepared(threading.Thread):
                 pass
         formats = self.stream.hq_formats
         if formats and not self._cancelled:
-            hq = HQStream(
-                *formats,
-                self.stream.local_ip,
-                self.stream.port,
-                duration=self.stream.duration,
-            )
-            hq.start()
+            if not base and self._mode:
+                self._find_lyrics()
+            hq = self._start_stream(formats)
             with self._lock:
                 if self._cancelled:
                     hq.stop()
                 else:
                     self.hq = hq
+
+    def _find_lyrics(self):
+        info = self.stream.info
+        self.is_song = lyrics.is_song(info)
+        if not self.is_song:
+            return
+        cuts = [
+            (seg.start, seg.end)
+            for seg in self.segments
+            if "music_offtopic" in seg.categories
+        ]
+        try:
+            self.lyrics = lyrics.find(info, self.stream.duration, cuts)
+            if self.lyrics:
+                self.has_video = lyrics.has_video(info)
+        except Exception:
+            # They are an extra: the video must play anyway. A database that is
+            # down or answers something unexpected is not worth a failure.
+            self.lyrics = None
+
+    def wants_full_screen(self, mode):
+        """Whether the lyrics replace the video in this mode."""
+        return bool(self.lyrics) and (
+            mode == "karaoke" or (mode in ("auto", "under") and not self.has_video)
+        )
+
+    def _start_stream(self, formats):
+        stream = self.stream
+        if self.wants_full_screen(self._mode):
+            video, audio = formats
+            hq = lyrics.LyricsStream(
+                self.lyrics,
+                stream.info,
+                audio,
+                stream.local_ip,
+                self.port,
+                square=video.get("width") == video.get("height"),
+            )
+            try:
+                hq.start()
+                self.full_screen = True
+                return hq
+            except (FormatError, OSError) as e:
+                hq.stop()
+                if self._base:
+                    raise
+                echo_warning("Could not show the lyrics: {}".format(e))
+        hq = HQStream(*formats, stream.local_ip, self.port, duration=stream.duration)
+        hq.start()
+        self.tracks = [
+            {**t, "trackContentId": hq.add_download(
+                "subs{}.vtt".format(t["trackId"]), t["trackContentId"]
+            )}
+            if t["trackContentType"] == "text/vtt"
+            else t
+            for t in (stream.media_info or {}).get("tracks", ())
+        ]  # fmt: skip
+        if self.lyrics and self.lyrics.synced:
+            url = hq.add_file("lyrics.vtt", lyrics.to_vtt(self.lyrics))
+            self.tracks.append(
+                captions.text_track(captions.LYRICS_TRACK, url, "Lyrics")
+            )
+        return hq
+
+    @property
+    def lyrics_kind(self):
+        if not self.is_song:
+            return None
+        return self.lyrics.kind if self.lyrics else "none"
+
+    @property
+    def media_info(self):
+        if not self.hq:
+            return self.stream.media_info or {}
+        if not self.tracks:
+            return HLS_MEDIA_INFO
+        return {
+            **HLS_MEDIA_INFO,
+            "tracks": self.tracks,
+            "textTrackStyle": captions.TEXT_STYLE,
+        }
 
     @property
     def complete(self):
@@ -136,7 +236,7 @@ class QueuePlayer:
 
     def __init__(self, cst, cast_info, queue, superseded, supersede_grace,
                  on_playing=None, ytdl_options=None, sb_actions=None, seek_to=None,
-                 resume=False):  # fmt: skip
+                 resume=False, show_lyrics=False):  # fmt: skip
         self.cst = cst
         self.queue = queue
         self._cast_info = cast_info
@@ -147,6 +247,12 @@ class QueuePlayer:
         self._sb_actions = sb_actions
         self._seek_to = seek_to
         self._resume = resume
+        self._show_lyrics = show_lyrics
+        self._mode = captions.get_mode() if show_lyrics else None
+        self._captions = captions.Captions(cst)
+        # The current video being prepared again, for another lyrics mode.
+        self._swap = None
+        self._swap_position = None
         self._listener = _LoadListener()
         cst.add_media_listener(self._listener)
         self._mpris = None
@@ -202,6 +308,9 @@ class QueuePlayer:
                 else:
                     failures = 0
                 first = False
+                if outcome == "swap":
+                    current, self._swap = self._swap, None
+                    continue
                 current = self._move(outcome)
                 if current is None:
                     return
@@ -219,12 +328,14 @@ class QueuePlayer:
         finally:
             if self._mpris:
                 self._mpris.stop()
+            self._captions.clear()
             for prepared in {*self._streams, current} - {None}:
                 prepared.stop()
 
     @property
     def _streams(self):
-        return [p for p in (self._playing, self._preload, self._behind) if p]
+        streams = (self._playing, self._preload, self._behind, self._swap)
+        return [p for p in streams if p]
 
     def _keep(self, old):
         """Keep the video that was playing if it is next to the current one."""
@@ -237,11 +348,12 @@ class QueuePlayer:
         if old:
             old.stop()
 
-    def _prepare(self, get_entry):
-        ports = {p.stream.port for p in self._streams if p.stream}
+    def _prepare(self, get_entry, base=None):
+        ports = {p.port for p in self._streams if p.port}
         prepared = Prepared(
-            get_entry, self._cast_info, self._ytdl_options, self._sb_actions, ports
-        )
+            get_entry, self._cast_info, self._ytdl_options, self._sb_actions, ports,
+            self._mode, base,
+        )  # fmt: skip
         prepared.start()
         return prepared
 
@@ -294,6 +406,8 @@ class QueuePlayer:
         "previous", "failed" or "stopped" (don't go on)."""
         entry = self.queue.current
         self._command = None
+        swapped_at, self._swap_position = self._swap_position, None
+        first = first and swapped_at is None
         if self._mpris:
             self._mpris.set_media(None, title=entry.title, duration=entry.duration)
         while not prepared.ready.wait(POLL_INTERVAL):
@@ -308,28 +422,32 @@ class QueuePlayer:
             if first:
                 click.echo("Remuxing {} with ffmpeg...".format(hq.description))
             try:
-                hq.wait_until_remuxed(FULL_REMUX_WAIT)
+                if not hq.wait_until_remuxed(FULL_REMUX_WAIT) and first:
+                    echo_warning(
+                        "Remuxing is taking long, starting playback early: seeking "
+                        "will be limited to the part ready so far"
+                    )
             except CattUserError as e:
                 prepared.error = str(e)
                 return "failed"
-        for seg in prepared.segments:
-            # It may have been played before.
-            seg.skipped = False
+        if swapped_at is None:
+            for seg in prepared.segments:
+                # It may have been played before.
+                seg.skipped = False
         content_id = self._url(prepared)
         key = resume_key(stream, entry.url)
 
-        position = self._start_position(prepared, key) if first else None
+        position = self._start_position(prepared, key) if first else swapped_at
         if position is None:
             position = self._after_intro(prepared)
 
-        click.echo(
-            "Queue {}{}.".format(
-                self.queue.position, ": " + hq.description if hq else ""
+        if swapped_at is None:
+            if len(self.queue.entries) > 1:
+                description = ": " + hq.description if hq else ""
+                click.echo("Queue {}{}.".format(self.queue.position, description))
+            click.echo(
+                'Playing "{}" on "{}"...'.format(stream.video_title, self.cst.cc_name)
             )
-        )
-        click.echo(
-            'Playing "{}" on "{}"...'.format(stream.video_title, self.cst.cc_name)
-        )
         self._listener.failed.clear()
         self.cst.play_media_url(
             content_id,
@@ -338,7 +456,7 @@ class QueuePlayer:
             thumb=stream.video_thumbnail,
             current_time=position,
             stream_type="BUFFERED" if hq else stream.stream_type,
-            media_info={**(HLS_MEDIA_INFO if hq else {}), **(stream.media_info or {})},
+            media_info=prepared.media_info,
         )
         old, self._playing = self._playing, prepared
         try:
@@ -349,8 +467,13 @@ class QueuePlayer:
                 self._keep(old)
         if outcome:
             return outcome
-        if self._on_playing:
+        if self._on_playing and swapped_at is None:
             self._on_playing(stream)
+        self._captions.show(
+            content_id, prepared.tracks, prepared.lyrics_kind, prepared.full_screen
+        )
+        if self._show_lyrics:
+            self._captions.show_lyrics(self._mode == "under")
         self._skipper = (
             sponsorblock.Skipper(prepared.segments) if prepared.segments else None
         )
@@ -440,6 +563,7 @@ class QueuePlayer:
             )
 
         gone = 0
+        outcome = None
         try:
             while True:
                 self._wake.wait(POLL_INTERVAL)
@@ -505,9 +629,55 @@ class QueuePlayer:
                     last_save = now
                 if not since:
                     self._preload_next(prepared, (duration or 0) - position)
+                if self._show_lyrics:
+                    self._check_mode(prepared)
+                    # Loading it while paused would resume playback.
+                    if state == "PLAYING" and self._swap_ready():
+                        self._swap_position = position
+                        outcome = "swap"
+                        return outcome
         except BaseException:
             save()
             raise
+        finally:
+            if self._swap and outcome != "swap":
+                self._swap.stop()
+                self._swap = None
+
+    def _check_mode(self, prepared):
+        """Apply a change of the lyrics mode while a video plays."""
+        mode = captions.get_mode()
+        if mode == self._mode:
+            return
+        self._mode = mode
+        # The videos next to this one are prepared again if it affects them.
+        for name in ("_preload", "_behind"):
+            near = getattr(self, name)
+            if near and not (
+                near.ready.is_set() and near.wants_full_screen(mode) == near.full_screen
+            ):
+                near.stop()
+                setattr(self, name, None)
+        if self._swap:
+            self._swap.stop()
+            self._swap = None
+        if prepared.wants_full_screen(mode) != prepared.full_screen:
+            # The other one goes on playing until this is ready.
+            entry = self.queue.current
+            self._swap = self._prepare(lambda: entry, prepared)
+        elif not prepared.full_screen:
+            self._captions.show_lyrics(mode == "under")
+
+    def _swap_ready(self):
+        swap = self._swap
+        if not swap or not swap.ready.is_set():
+            return False
+        if swap.error:
+            echo_warning("Could not change how the lyrics are shown: " + swap.error)
+            swap.stop()
+            self._swap = None
+            return False
+        return swap.complete
 
     @staticmethod
     def _intro_end(prepared):

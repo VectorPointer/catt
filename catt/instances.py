@@ -16,7 +16,7 @@ from pathlib import Path
 SUPERSEDE_SIGNAL = signal.SIGUSR1
 
 
-def _dir():
+def runtime_dir():
     base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
     path = Path(base) / "catt"
     path.mkdir(parents=True, exist_ok=True)
@@ -25,14 +25,14 @@ def _dir():
 
 @contextmanager
 def _locked():
-    with open(_dir() / "instances.lock", "w") as lock:
+    with open(runtime_dir() / "instances.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
 def _pidfile(device_id):
     safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in device_id)
-    return _dir() / "{}.pid".format(safe)
+    return runtime_dir() / "{}.pid".format(safe)
 
 
 def _is_catt(pid):

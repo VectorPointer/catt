@@ -20,9 +20,13 @@ MIN_POSITION = 15
 END_MARGIN = 30
 
 
-def _store_path():
+def state_dir():
     base = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
-    return Path(base) / "catt" / "resume.json"
+    return Path(base) / "catt"
+
+
+def _store_path():
+    return state_dir() / "resume.json"
 
 
 def _load():

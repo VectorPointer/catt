@@ -66,6 +66,34 @@ playlist at the video where it was stopped.
 
 The Chromecast takes a few seconds to start each video.
 
+### Lyrics (`--lyrics`, `catt lyrics`)
+
+    catt cast -H --lyrics "https://music.youtube.com/watch?v=..."
+    catt lyrics karaoke
+
+With `-H --lyrics`, catt looks for the lyrics of the songs cast from YouTube in
+[LRCLIB](https://lrclib.net), a free lyrics database (it is sent the title and the
+artist). `catt lyrics MODE` chooses how they are shown, and is remembered; a change
+applies at once to the song being cast:
+
+- `auto` (default): full screen, next to the cover and coloured as they are sung,
+  for songs whose video is just a picture. Real videos are left alone.
+- `under`: like `auto`, and as subtitles of the songs with a video.
+- `karaoke`: always full screen, instead of the video.
+- `off`: never.
+
+If there are no lyrics the video (or the cover) is shown as usual. The start of each
+line is exact; within the line, the words are coloured at an estimated pace unless
+the database has their times. Lyrics without times scroll slowly, full screen only.
+Lyrics are matched by length, and moved around the parts without music that
+SponsorBlock knows (`music_offtopic`), so they stay in time in music videos.
+
+Drawing them takes some 10 seconds per song; in a playlist, it is done while the
+previous one plays.
+
+For desktop widgets, `$XDG_RUNTIME_DIR/catt/now-playing.json` has the lyrics and
+subtitle tracks of what is being cast with `-H`; `catt subs` switches between them.
+
 ### Local videos: MKV, HEVC, AC3/DTS, picking tracks
 
 The Chromecast only plays MP4/WebM with H.264 (up to 1080p30 or 720p60) or

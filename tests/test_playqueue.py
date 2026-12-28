@@ -42,6 +42,8 @@ class TestLink(unittest.TestCase):
             WATCH + "bad&list=PL1",
         ):
             self.assertIsNone(PlaylistLink.parse(url), url)
+        link = PlaylistLink.parse(WATCH + A + "&t=9", single=True)
+        self.assertEqual((link.video_id, link.video_url), (A, WATCH + A + "&t=9"))
 
 
 class TestQueue(unittest.TestCase):
@@ -144,8 +146,11 @@ class FakePrepared:
 
     def __init__(self, get_entry, *args):
         self.get_entry, self.entry, self.error = get_entry, None, None
-        self.stream = self.hq = None
+        self.stream = self.hq = self.port = self.lyrics_kind = None
+        self.tracks, self.media_info = [], {}
+        self.mode, self.base = args[-2:]
         FakePrepared.made += 1
+        self.full_screen = self.mode == "karaoke"
         self.segments = []
         self.ready = threading.Event()
         self.complete = True
@@ -165,6 +170,9 @@ class FakePrepared:
             )  # fmt: skip
         self.ready.set()
 
+    def wants_full_screen(self, mode):
+        return mode == "karaoke"
+
     def stop(self):
         if self.entry:
             FakePrepared.stopped.append(self.entry.video_id)
@@ -174,21 +182,33 @@ class TestPlayer(unittest.TestCase):
     def setUp(self):
         FakePrepared.broken, FakePrepared.segments_of = (), {}
         FakePrepared.stopped, FakePrepared.made = [], 0
+        self.captions = mock.Mock()
+        self.mode = "auto"
         self.store = mock.Mock()
         self.store.get_position.return_value = None
         for name, value in (
             ("Prepared", FakePrepared),
             ("MprisBridge", mock.Mock()),
             ("resume_store", self.store),
+            ("captions.Captions", lambda cst: self.captions),
+            ("captions.get_mode", lambda: self.mode),
             ("POLL_INTERVAL", 0.01),
             ("IDLE_GRACE", 0.1),
         ):
-            patch = mock.patch.object(queue_player, name, value)
+            patch = mock.patch("catt.queue_player." + name, value)
             patch.start()
             self.addCleanup(patch.stop)
         self.cast = FakeCast()
         self.superseded = None
         self.error = None
+        self.thread = None
+        # Before the patches end: it would go on during the next test.
+        self.addCleanup(self.end)
+
+    def end(self):
+        if self.thread and self.thread.is_alive():
+            self.superseded = time.monotonic() - 1
+            self.thread.join(5)
 
     def play(self, queue, **kwargs):
         self.player = QueuePlayer(
@@ -315,6 +335,23 @@ class TestPlayer(unittest.TestCase):
         self.cast.at(8.1)
         self.wait_loaded(A, B)
         self.assertEqual(self.cast.seeks, [6])
+
+    def test_changing_how_the_lyrics_are_shown(self):
+        self.play(PlayQueue(entries(A, B)), show_lyrics=True)
+        self.wait_loaded(A)
+        self.cast.at(4)
+        # Under the video: nothing to load again.
+        self.mode = "under"
+        self.wait(lambda: self.captions.show_lyrics.call_args == mock.call(True))
+        self.assertEqual(self.cast.loaded, [(A, 0)])
+        # Full screen: the same video goes on where it was.
+        self.mode = "karaoke"
+        self.wait_loaded(A, A)
+        self.assertEqual(self.cast.loaded[1], (A, 4))
+        self.assertIsNotNone(self.player._playing.base)
+        self.cast.finish()
+        self.wait_loaded(A, A, B)
+        self.assertTrue(self.player._playing.full_screen)
 
     def test_resumes_only_the_first(self):
         self.store.get_position.return_value = 7

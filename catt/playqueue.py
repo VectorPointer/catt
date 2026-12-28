@@ -41,9 +41,9 @@ class PlaylistLink:
         self.url = url
 
     @classmethod
-    def parse(cls, url):
+    def parse(cls, url, single=False):
         """The link's parts, or None if it isn't a YouTube playlist or a
-        YouTube Music song."""
+        YouTube Music song (or, with `single`, any YouTube video)."""
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower()
         query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
@@ -58,7 +58,7 @@ class PlaylistLink:
         if video_id and not VIDEO_ID.match(video_id):
             return None
         playlist_id, music = query.get("list"), host == MUSIC_HOST
-        if not playlist_id and not (music and video_id):
+        if not playlist_id and not ((music or single) and video_id):
             return None
         return cls(video_id, playlist_id, music, url)
 

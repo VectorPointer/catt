@@ -44,6 +44,7 @@ from .playqueue import MIX_ENTRIES
 from .playqueue import PlaylistLink
 from .playqueue import PlayQueue
 from .queue_player import QueuePlayer
+from . import captions
 from . import instances
 from . import resume as resume_store
 from . import sponsorblock as sponsorblock_api
@@ -62,6 +63,8 @@ CONFIG_PATH = Path(CONFIG_DIR, "catt.cfg")
 STATE_PATH = Path(CONFIG_DIR, "state.json")
 
 WAIT_PLAY_TIMEOUT = 30
+# Id of a subtitle file next to a video, among the tracks of the video.
+EXTERNAL_TRACK = 500
 
 PROGRAM_NAME = "catt"
 try:
@@ -331,6 +334,12 @@ def cli(ctx, device):
     help="With -H: when a YouTube playlist (or a YouTube Music song) ends, go on "
     "with the videos YouTube recommends after it, until stopped.",
 )
+@click.option(
+    "--lyrics",
+    is_flag=True,
+    help="With -H: show the lyrics of the songs cast from YouTube, instead of the "
+    "cover if they have no video. Choose how with `catt lyrics`, also while casting.",
+)
 @click.pass_obj
 def cast(settings, **kwargs):
     try:
@@ -424,6 +433,7 @@ def _cast(
     audio_track: str = None,
     subs_track: str = None,
     autoplay: bool = False,
+    lyrics: bool = False,
 ):
     if mark_watched:
         try:
@@ -431,7 +441,12 @@ def _cast(
         except ValueError as e:
             raise CliError(str(e))
     link = PlaylistLink.parse(video_url) if hq and not no_playlist else None
-    if link and (link.playlist_id or autoplay):
+    if lyrics and hq and not link and not title and not subtitles:
+        link = PlaylistLink.parse(video_url, single=True)
+        if link:
+            link.playlist_id = None
+            autoplay = False
+    if link and (link.playlist_id or autoplay or lyrics):
         _cast_queue(
             settings,
             link,
@@ -444,6 +459,7 @@ def _cast(
             sponsorblock=sponsorblock,
             sb_actions=sb_actions,
             mark_watched=mark_watched,
+            lyrics=lyrics,
         )
         return
     controller = "default" if force_default or ytdl_option or hq else None
@@ -569,7 +585,7 @@ def _cast(
                     )
                 )
                 skipper = sponsorblock_api.Skipper(segments)
-    content_id = mpris = None
+    content_id = mpris = published = None
     try:
         if playlist_playback:
             click.echo("Casting remote playlist {}...".format(video_url))
@@ -602,17 +618,25 @@ def _cast(
 
             if hq_stream:
                 content_id = hq_stream.url
+                hq_tracks = list(getattr(hq_stream, "tracks", ()))
+                active_track = getattr(hq_stream, "active_track", None)
+                if subs:
+                    active_track = EXTERNAL_TRACK
+                    hq_tracks.insert(
+                        0, captions.text_track(EXTERNAL_TRACK, subs.url, "File")
+                    )
+                media_info = {**HLS_MEDIA_INFO, **(stream.media_info or {})}
+                if hq_tracks:
+                    media_info["tracks"] = hq_tracks
+                    media_info["textTrackStyle"] = captions.TEXT_STYLE
                 cst.play_media_url(
                     hq_stream.url,
                     title=title or stream.video_title,
                     content_type=HLS_CONTENT_TYPE,
-                    subtitles=subs.url
-                    if subs
-                    else getattr(hq_stream, "subs_url", None),
                     thumb=stream.video_thumbnail,
                     current_time=seek_to or 0,
                     stream_type="BUFFERED",
-                    media_info={**HLS_MEDIA_INFO, **(stream.media_info or {})},
+                    media_info=media_info,
                 )
             elif cst.info_type == "url":
                 content_id = stream.video_url
@@ -640,6 +664,11 @@ def _cast(
             if not _wait_until_playing(cst, content_id, WAIT_PLAY_TIMEOUT):
                 raise CliError("Playback of {} file has failed".format(local_or_remote))
             _RUN["playing"] = True
+            if hq_stream:
+                published = captions.Captions(cst)
+                published.show(content_id, media_info.get("tracks", ()))
+                if active_track is not None and not published.enable(active_track):
+                    echo_warning("Could not show the subtitles")
             if mark_watched:
                 _mark_watched(stream, mark_watched, background=True)
             # Show up in desktop media widgets / playerctl, and take their commands.
@@ -689,6 +718,8 @@ def _cast(
     finally:
         if mpris:
             mpris.stop()
+        if published:
+            published.clear()
         if hq_stream:
             hq_stream.stop()
 
@@ -713,6 +744,7 @@ def _cast_queue(
     sponsorblock,
     sb_actions,
     mark_watched,
+    lyrics,
 ):
     """Cast the videos of a YouTube playlist one after another (see playqueue.py)."""
     try:
@@ -748,7 +780,7 @@ def _cast_queue(
     if not entries:
         if not link.video_id:
             raise CliError("Playlist is empty")
-        entries = [Entry(link.video_id)]
+        entries = [Entry(link.video_id, url=link.video_url)]
     queue = PlayQueue.from_playlist(
         entries, link, shuffle=shuffle, more=recommended if autoplay else None
     )
@@ -776,6 +808,7 @@ def _cast_queue(
         sb_actions=actions,
         seek_to=seek_to,
         resume=resume,
+        show_lyrics=lyrics,
     ).run()
 
 
@@ -922,8 +955,11 @@ def _track_position(
     is_flag=True,
     help="Go on with YouTube's recommendations after a playlist (see `cast --help`).",
 )
+@click.option(
+    "--lyrics", is_flag=True, help="Show the lyrics of songs (see `cast --help`)."
+)
 @click.pass_context
-def resume(ctx, sb_actions, mark_watched, audio_track, subs_track, autoplay):
+def resume(ctx, sb_actions, mark_watched, audio_track, subs_track, autoplay, lyrics):
     entry = resume_store.last()
     if not entry:
         raise CliError("Nothing to resume")
@@ -940,7 +976,25 @@ def resume(ctx, sb_actions, mark_watched, audio_track, subs_track, autoplay):
         audio_track=audio_track or tracks.get("audio_track"),
         subs_track=subs_track or tracks.get("subs_track"),
         autoplay=autoplay,
+        lyrics=lyrics,
     )
+
+
+@cli.command(short_help="Choose how `cast --lyrics` shows the lyrics of songs.")
+@click.argument("mode", required=False, type=click.Choice(captions.MODES))
+def lyrics(mode):
+    """Without MODE, print the current one. It applies at once to a song being cast.
+
+    \b
+    auto     full screen for songs without a video, nothing for the others
+    under    like auto, and under the video for the others
+    karaoke  always full screen, instead of the video
+    off      never
+    """
+    if mode:
+        captions.set_mode(mode)
+    else:
+        click.echo(captions.get_mode())
 
 
 @cli.command(short_help="List the audio and subtitle tracks of a local video.")

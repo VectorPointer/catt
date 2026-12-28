@@ -21,13 +21,16 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
 from typing import List
 from typing import Optional
 
+from .captions import text_track
 from .error import FormatError
+from .hq_stream import _die_with_parent
 from .hq_stream import SEGMENT_SECONDS
 from .hq_stream import HQStream
 
@@ -37,6 +40,8 @@ IMAGE_SUB_CODECS = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"}
 DIRECT_CONTAINERS = {".mp4", ".m4v", ".webm"}
 H264_PROFILES = {"Baseline", "Constrained Baseline", "Main", "High"}
 VAAPI_DEVICE = os.environ.get("CATT_VAAPI_DEVICE", "/dev/dri/renderD128")
+# Extracting subtitles reads the whole file.
+SUBS_TIMEOUT = 300
 SUBS_OFF = {"off", "no", "none", "0"}
 
 # ISO 639-1 codes and common names -> the ISO 639-2 codes used in MKV/MP4 files.
@@ -354,7 +359,11 @@ class LocalStream(HQStream):
         super().__init__(None, None, local_ip, port, duration=plan.duration)
         self.plan = plan
         self._encoder = None
-        self.subs_url = None
+        # Subtitle tracks for the device, and the one to show at first.
+        self.tracks = []
+        self.active_track = None
+        self._extractor = None
+        self._subs_error = None
 
     @property
     def description(self):
@@ -459,29 +468,82 @@ class LocalStream(HQStream):
                 errors.append("{}: {}".format(encoder, e))
         else:
             raise FormatError("; ".join(errors))
-        if self.plan.sub is not None and not self.plan.burn_subs:
-            self._extract_subs()
+        self._offer_subs()
 
-    def _extract_subs(self):
-        target = os.path.join(self._dir, "subs.vtt")
-        try:
-            subprocess.run(
-                [
-                    "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-                    "-i", self.plan.path, "-map", "0:{}".format(self.plan.sub.index),
-                    "-c:s", "webvtt", "-f", "webvtt", target,
-                ],
-                check=True, capture_output=True, timeout=180,
-            )  # fmt: skip
-        except (subprocess.SubprocessError, OSError) as e:
-            stderr = getattr(e, "stderr", b"") or b""
-            self.plan.warnings.append(
-                "Could not extract the subtitles: {}".format(
-                    stderr.decode(errors="replace").strip() or e
+    @staticmethod
+    def _subs_file(sub):
+        return "subs{}.vtt".format(sub.number)
+
+    def _offer_subs(self):
+        """Every text subtitle track of the file, to switch between them."""
+        plan = self.plan
+        subs = [s for s in plan.subs if s.codec in TEXT_SUB_CODECS]
+        if not subs or plan.burn_subs:
+            return
+        # The whole file has to be read: only wait for it if one is shown.
+        extracting = threading.Thread(target=self._extract_subs, args=(subs,))
+        extracting.daemon = True
+        extracting.start()
+        if plan.sub is not None:
+            extracting.join()
+            if self._subs_error:
+                plan.warnings.append(
+                    "Could not extract the subtitles: " + self._subs_error
+                )
+                return
+            self.active_track = plan.sub.number
+        for sub in subs:
+            self._on_request[self._subs_file(sub)] = extracting.join
+            language = sub.language or "und"
+            self.tracks.append(
+                text_track(
+                    sub.number,
+                    "http://{}:{}/{}".format(
+                        self.local_ip, self.port, self._subs_file(sub)
+                    ),
+                    "{} ({})".format(sub.title, language) if sub.title else language,
+                    language,
                 )
             )
-            return
-        self.subs_url = "http://{}:{}/subs.vtt".format(self.local_ip, self.port)
+
+    def _extract_subs(self, subs):
+        folder = os.path.join(self._dir, "subs")
+        try:
+            os.mkdir(folder)
+            cmd = [
+                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-i", self.plan.path,
+            ]  # fmt: skip
+            for sub in subs:
+                cmd += ["-map", "0:{}".format(sub.index), "-c:s", "webvtt"]
+                cmd += ["-f", "webvtt", os.path.join(folder, self._subs_file(sub))]
+            # Killed with this process, as its thread ends then.
+            process = subprocess.Popen(
+                cmd, stderr=subprocess.PIPE, preexec_fn=_die_with_parent
+            )
+            self._extractor = process
+            try:
+                _, stderr = process.communicate(timeout=SUBS_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+            if process.returncode != 0:
+                self._subs_error = stderr.decode(errors="replace").strip() or (
+                    "exit code {}".format(process.returncode)
+                )
+                return
+            for sub in subs:
+                name = self._subs_file(sub)
+                os.replace(os.path.join(folder, name), os.path.join(self._dir, name))
+        except (subprocess.SubprocessError, OSError, TypeError) as e:
+            # TypeError: stopped meanwhile (there is no self._dir).
+            self._subs_error = str(e)
+
+    def stop(self):
+        if self._extractor and self._extractor.poll() is None:
+            self._extractor.kill()
+        super().stop()
 
 
 def tracks_summary(path):

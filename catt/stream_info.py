@@ -210,6 +210,13 @@ class StreamInfo:
         return None
 
     @property
+    def info(self):
+        """What yt-dlp says of the video, or None."""
+        if self.is_remote_file or self.is_playlist_with_active_entry:
+            return self._info
+        return None
+
+    @property
     def start_time(self):
         """Where the link asks playback to start (e.g. YouTube's &t=610s)."""
         if self.is_remote_file or self.is_playlist_with_active_entry:

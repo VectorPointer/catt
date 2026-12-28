@@ -248,6 +248,13 @@ class _HLSFileHandler(SimpleHTTPRequestHandler):
         self.send_response(204)
         self.end_headers()
 
+    def do_GET(self):
+        # Subtitles may still be on their way: files appear once complete.
+        get_ready = self.server.on_request.get(self.path.strip("/"))
+        if get_ready:
+            get_ready()
+        super().do_GET()
+
     def handle(self):
         try:
             super().handle()
@@ -271,6 +278,37 @@ class HQStream:
         self._ffmpeg = None
         self._stderr = None
         self._proxy = None
+        # Functions that get a file ready before it is served, by its name.
+        self._on_request = {}
+
+    def add_file(self, name, text):
+        """Serve a text file next to the stream (once started). Returns its URL."""
+        path = os.path.join(self._dir, name)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(path + ".tmp", path)
+        return f"http://{self.local_ip}:{self.port}/{name}"
+
+    def add_download(self, name, url):
+        """Like add_file, with a remote file: downloaded when it is asked for (it
+        may lack the CORS headers the receiver requires)."""
+        lock = threading.Lock()
+
+        def download():
+            with lock:
+                if not self._dir or os.path.exists(os.path.join(self._dir, name)):
+                    return
+                try:
+                    resp = requests.get(url, timeout=20)
+                    resp.raise_for_status()
+                    resp.encoding = "utf-8"
+                    self.add_file(name, resp.text)
+                except (requests.RequestException, OSError):
+                    # It is answered with a 404.
+                    pass
+
+        self._on_request[name] = download
+        return f"http://{self.local_ip}:{self.port}/{name}"
 
     @property
     def url(self):
@@ -303,29 +341,35 @@ class HQStream:
         # YouTube hands out media URLs that only become valid a few seconds
         # after extraction (requests before then are answered with 403).
         available_at = max(
-            f.get("available_at") or 0 for f in (self.video_format, self.audio_format)
+            f.get("available_at") or 0
+            for f in (self.video_format, self.audio_format)
+            if f
         )
         time.sleep(max(0, available_at - time.time()))
 
-    def _ffmpeg_args(self):
-        """ffmpeg input, mapping and codec arguments (before the HLS output)."""
+    def _proxy_inputs(self, *tracks):
+        """ffmpeg inputs for the video and/or audio tracks, through a RangeProxy."""
         session = requests.Session()
         proxy = ThreadingHTTPServer(("127.0.0.1", 0), _RangeProxyHandler)
         proxy.daemon_threads = True
         proxy.session = session
         proxy.upstream_error = None
+        formats = {"video": self.video_format, "audio": self.audio_format}
         proxy.tracks = {
             name: (fmt["url"], fmt.get("http_headers"), _content_length(fmt, session))
-            for name, fmt in (
-                ("video", self.video_format),
-                ("audio", self.audio_format),
-            )
+            for name, fmt in formats.items()
+            if name in tracks
         }
         self._proxy = proxy
-        proxy_port = self._serve(proxy)
+        port = self._serve(proxy)
         return [
-            "-i", f"http://127.0.0.1:{proxy_port}/video",
-            "-i", f"http://127.0.0.1:{proxy_port}/audio",
+            arg for name in tracks for arg in ("-i", f"http://127.0.0.1:{port}/{name}")
+        ]
+
+    def _ffmpeg_args(self):
+        """ffmpeg input, mapping and codec arguments (before the HLS output)."""
+        return [
+            *self._proxy_inputs("video", "audio"),
             "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
             # Repeat SPS/PPS on every keyframe: YouTube streams also use non-IDR
             # keyframes, and segments starting on one would otherwise lack them,
@@ -353,6 +397,7 @@ class HQStream:
             functools.partial(_HLSFileHandler, directory=self._dir),
         )
         files.daemon_threads = True
+        files.on_request = self._on_request
         self._serve(files)
 
         playlist = os.path.join(self._dir, "index.m3u8")
