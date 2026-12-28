@@ -40,6 +40,8 @@ from .util import echo_warning
 PORT = 47800
 PAGE = Path(__file__).with_name("remote.html")
 MAX_BODY = 200_000
+# Where a funnel of Tailscale finds the page, whatever the address in the network is.
+LOOPBACK = "127.0.0.1"
 REQUEST_TIMEOUT = 20
 # First byte of a TLS connection.
 TLS_HANDSHAKE = b"\x16"
@@ -110,9 +112,9 @@ def tunnel_path():
     return resume.state_dir() / "remote-tunnel"
 
 
-def is_served(address):
+def is_served(address, port=PORT):
     try:
-        socket.create_connection((address, PORT), 2).close()
+        socket.create_connection((address, port), 2).close()
     except OSError:
         return False
     return True
@@ -546,6 +548,17 @@ class RemoteServer:
     def start(self):
         self._thread.start()
 
+    def _listen(self):
+        """In the network and, for a funnel, in this computer."""
+        server = _Server((self.address, self._port), _Handler)
+        if self.address == LOOPBACK:
+            return server, None
+        try:
+            return server, _Server((LOOPBACK, self._port), _Handler)
+        except OSError:
+            server.server_close()
+            raise
+
     def _serve(self):
         try:
             context = tls.get_context(_tls_folder(), self.address)
@@ -554,13 +567,14 @@ class RemoteServer:
             return
         while not self._closed.is_set():
             try:
-                server = _Server((self.address, self._port), _Handler)
+                server, local = self._listen()
             except OSError:
                 # The catt that this one replaces may still be closing.
                 self._closed.wait(1)
                 continue
-            server.tls = context
-            server.remote = self._remote
+            for each in filter(None, (server, local)):
+                each.tls = context
+                each.remote = self._remote
             # Makes the folder too.
             get_key()
             _address_path().write_text(self.address + "\n")
@@ -572,8 +586,13 @@ class RemoteServer:
                     _tls_folder() / "ca.crt",
                     tunnel_path(),
                 )
+            if local:
+                threading.Thread(target=local.serve_forever, daemon=True).start()
             if not self._closed.is_set():
                 server.serve_forever()
+            if local:
+                local.shutdown()
+                local.server_close()
             if self._tunnel:
                 self._tunnel.close()
             server.server_close()

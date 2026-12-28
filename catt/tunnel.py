@@ -3,8 +3,11 @@ quick tunnel of Cloudflare, with an address that its authority certifies.
 
 It needs no account, and never uses one that `cloudflared` may be logged in with. The
 address is a random one that lasts as long as the tunnel.
+
+Or a funnel of Tailscale, which the user sets up once and always has the same address.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -183,3 +186,29 @@ def get_address(path, timeout=30):
         if time.monotonic() > deadline:
             raise CattUserError("the tunnel does not work yet")
         time.sleep(0.2)
+
+
+def _parse_funnel(config, port):
+    for site, public in (config.get("AllowFunnel") or {}).items():
+        handlers = ((config.get("Web") or {}).get(site) or {}).get("Handlers") or {}
+        target = (handlers.get("/") or {}).get("Proxy", "")
+        if public and re.fullmatch(
+            r"https\+insecure://(127\.0\.0\.1|localhost):{}/?".format(port), target
+        ):
+            return "https://" + site.removesuffix(":443")
+    return None
+
+
+def get_funnel(port):
+    """The address of the funnel of Tailscale that leads to that port, if any."""
+    try:
+        status = subprocess.run(
+            ["tailscale", "funnel", "status", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return _parse_funnel(json.loads(status.stdout or "{}"), port)
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return None

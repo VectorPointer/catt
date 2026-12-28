@@ -1235,7 +1235,7 @@ def lyrics(mode, delay):
 def remote_link(settings, new_key, lan):
     """Print the link of the page that `cast -H --remote` serves while it casts a
     queue. Whoever has it, in the same network, can control the queue. With
-    `--remote-tunnel`, from anywhere."""
+    `--remote-tunnel`, or a funnel of Tailscale to it, from anywhere."""
     device = settings["selected_device"]
     address = remote_page.get_address() or get_local_ip(
         device if is_ipaddress(device) else "192.168.1.1"
@@ -1249,6 +1249,8 @@ def remote_link(settings, new_key, lan):
             tunnelled = tunnel.get_address(remote_page.tunnel_path())
         except CattUserError as e:
             echo_warning("Link for the local network only: {}".format(e))
+        else:
+            tunnelled = tunnelled or tunnel.get_funnel(remote_page.PORT)
     key = remote_page.get_key(renew=new_key)
     click.echo(remote_page.link(address, key, tunnelled))
 

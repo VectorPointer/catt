@@ -333,7 +333,7 @@ try {
 } catch (e) {}
 addEventListener("hashchange", () => location.reload());
 // Through a tunnel there is no warning to remove.
-if (location.hostname.endsWith(".trycloudflare.com")) document.getElementById("trust").remove();
+if (/\.(trycloudflare\.com|ts\.net)$/.test(location.hostname)) document.getElementById("trust").remove();
 
 async function ask(path, data) {
   let answer, body;

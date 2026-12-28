@@ -334,6 +334,52 @@ class TestRemote(unittest.TestCase):
         self.wait(lambda: process.poll() is not None)
         self.assertIsNone(tunnel.get_address(where))
 
+    def test_funnel(self):
+        site = "tv.tail1.ts.net:443"
+        proxy = "https+insecure://127.0.0.1:47800"
+
+        def find(site=site, proxy=proxy, public=True, port=47800):
+            config = {
+                "Web": {site: {"Handlers": {"/": {"Proxy": proxy}}}},
+                "AllowFunnel": {site: public},
+            }
+            answer = SimpleNamespace(stdout=json.dumps(config))
+            with mock.patch("catt.tunnel.subprocess.run", return_value=answer):
+                return tunnel.get_funnel(port)
+
+        self.assertEqual(find(), "https://tv.tail1.ts.net")
+        self.assertEqual(
+            find(site="tv.tail1.ts.net:8443"), "https://tv.tail1.ts.net:8443"
+        )
+        # Of something else, or not public.
+        self.assertIsNone(find(port=4780))
+        self.assertIsNone(find(public=False))
+        for error in (
+            {"side_effect": FileNotFoundError},
+            {"return_value": SimpleNamespace(stdout="")},
+            {"return_value": SimpleNamespace(stdout="null")},
+        ):
+            with mock.patch("catt.tunnel.subprocess.run", **error):
+                self.assertIsNone(tunnel.get_funnel(47800))
+
+    def test_also_in_this_computer(self):
+        self.server.close()
+        other = remote.RemoteServer(self.player, "127.0.0.2", port=self.port)
+        other.start()
+        self.addCleanup(other.close)
+        self.wait(lambda: other._server)
+        for address in "127.0.0.1", "127.0.0.2":
+            url = "https://{}:{}/api/state".format(address, self.port)
+            for key, code in (self.key, 200), ("x", 403):
+                answer = requests.get(
+                    url, headers={"X-Catt-Key": key}, timeout=5, verify=False
+                )
+                self.assertEqual(answer.status_code, code)
+        other.close()
+        # Both are free again.
+        self.wait(lambda: not remote.is_served("127.0.0.1", self.port))
+        self.wait(lambda: not remote.is_served("127.0.0.2", self.port))
+
     def test_waits_for_the_port(self):
         other = remote.RemoteServer(self.player, "127.0.0.1", port=self.port)
         other.start()

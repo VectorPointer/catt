@@ -134,6 +134,15 @@ of Cloudflare. It needs `cloudflared`, but no account (it never uses yours), and
 - the address is another one each time, so the link has to be opened again. `catt
   remote` prints it, and `catt remote --lan` the one for the local network.
 
+A [funnel of Tailscale](https://tailscale.com/kb/1223/funnel) does the same with an
+address that is always the same, and that Tailscale can't read the traffic of. It needs
+a free account, but nothing in the phone. Set it up once, and use plain `--remote`:
+
+    tailscale funnel --bg https+insecure://127.0.0.1:47800
+
+`catt remote` finds it and prints its address. `tailscale funnel --https=443 off`
+removes it.
+
 What the device already has can't be changed, so the next song may be settled some
 time before it starts.
 
