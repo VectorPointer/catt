@@ -1196,9 +1196,13 @@ def lyrics(mode):
 def remote_link(settings, new_key):
     """Print the link of the page that `cast -H --remote` serves while it casts a
     queue. Whoever has it, in the same network, can control the queue."""
-    address = get_local_ip(settings["selected_device"] or "192.168.1.1")
-    if not address:
-        raise CliError("Local IP-address could not be determined")
+    device = settings["selected_device"]
+    address = remote_page.get_address() or get_local_ip(
+        device if is_ipaddress(device) else "192.168.1.1"
+    )
+    fail_if_no_ip(address)
+    if not remote_page.is_served(address):
+        echo_warning("Nothing is being cast with --remote: it won't open until then")
     click.echo(remote_page.link(address, remote_page.get_key(renew=new_key)))
 
 

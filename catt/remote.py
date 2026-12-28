@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler
@@ -76,6 +77,29 @@ def get_key(renew=False):
         f.write(key + "\n")
     tmp.replace(path)
     return key
+
+
+def _address_path():
+    return resume.state_dir() / "remote-address"
+
+
+def get_address():
+    """Where the page is, or was the last time if it is still ours. Or None."""
+    try:
+        address = _address_path().read_text().strip()
+        with socket.socket() as s:
+            s.bind((address, 0))
+    except OSError:
+        return None
+    return address
+
+
+def is_served(address):
+    try:
+        socket.create_connection((address, PORT), 2).close()
+    except OSError:
+        return False
+    return True
 
 
 def link(address, key=None):
@@ -445,6 +469,9 @@ class RemoteServer:
                 continue
             server.daemon_threads = True
             server.remote = self._remote
+            # Makes the folder too.
+            get_key()
+            _address_path().write_text(self.address + "\n")
             self._server = server
             if not self._closed.is_set():
                 server.serve_forever()

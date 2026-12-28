@@ -320,6 +320,13 @@ class TestPlayer(unittest.TestCase):
         self.thread.join(5)
         self.assertFalse(self.thread.is_alive())
 
+    def test_learns_the_title(self):
+        queue = PlayQueue([Entry(A)])
+        self.play(queue)
+        self.wait_loaded(A)
+        entry = queue.current
+        self.assertEqual((entry.title, entry.channel, entry.duration), ("a", "x", 10))
+
     def test_plays_in_order_and_ends(self):
         self.play(PlayQueue(entries(A, B)))
         self.wait_loaded(A)

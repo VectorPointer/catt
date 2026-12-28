@@ -508,6 +508,7 @@ class QueuePlayer:
             for seg in prepared.segments:
                 # It may have been played before.
                 seg.skipped = False
+        self.queue.describe(entry, stream.video_title, stream.uploader, stream.duration)
         content_id = self._url(prepared)
         key = resume_key(stream, entry.url)
 

@@ -93,6 +93,30 @@ the next one, sound and picture, leaving out the silence around them. This means
   choosing another video, loads it, which takes a few seconds. So do videos over 20
   minutes.
 
+### Remote for the phone (`--remote`, `catt remote`)
+
+    catt cast -H --remote "https://www.youtube.com/watch?v=...&list=..."
+    catt remote | qrencode -t ANSIUTF8
+
+With `--remote`, catt serves a web page while it casts a YouTube playlist or video,
+at port 47800 of the computer. `catt remote` prints its link; open it on a phone in
+the same network to:
+
+- play, pause, seek, skip, and change the volume and how the lyrics are shown;
+- reorder, remove, shuffle and jump to what is next in the queue;
+- search YouTube, or paste the link of a video or playlist, and add it now, next or at
+  the end;
+- add a list of songs, as text or as a CSV exported from Spotify. Each one is looked
+  for on YouTube.
+
+The link has a key that is always the same, so it can be kept in the home screen.
+Whoever has it, in your network, can control the queue; `catt remote --new-key` makes
+another. The page is plain HTTP, not encrypted: don't use it in networks you don't
+trust. When nothing is being cast with `--remote` there is nothing listening.
+
+What the device already has can't be changed, so the next song may be settled some
+time before it starts.
+
 ### Lyrics (`--lyrics`, `catt lyrics`)
 
     catt cast -H --lyrics "https://music.youtube.com/watch?v=..."

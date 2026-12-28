@@ -291,6 +291,15 @@ class PlayQueue:
     def find(self, key):
         return next((e for e in list(self.entries) if e.key == key), None)
 
+    def describe(self, entry, title, channel, duration):
+        """Fill in what the link didn't tell."""
+        with self._lock:
+            if not entry.title:
+                entry.title = title
+                entry.channel = entry.channel or channel
+                entry.duration = entry.duration or duration
+                self.version += 1
+
     def jump(self, entry):
         """Go to any of them."""
         with self._lock:

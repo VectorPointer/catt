@@ -114,6 +114,14 @@ class TestRemote(unittest.TestCase):
         self.player.playing = None
         self.assertTrue(self.ask("/api/state").json()["loading"])
 
+    def test_link(self):
+        self.assertEqual(remote.get_address(), "127.0.0.1")
+        self.assertEqual(
+            remote.link("127.0.0.1"), "http://127.0.0.1:47800/#" + self.key
+        )
+        (self.folder / "remote-address").write_text("203.0.113.7\n")
+        self.assertIsNone(remote.get_address())
+
     def test_controls(self):
         self.do("next")
         self.do("previous")
