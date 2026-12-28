@@ -74,10 +74,12 @@ class PlaylistLink:
 
 
 class Entry:
-    def __init__(self, video_id, title=None, duration=None, playlist_id=None, url=None):
+    def __init__(self, video_id, title=None, duration=None, playlist_id=None, url=None,
+                 channel=None):  # fmt: skip
         self.video_id = video_id
         self.title = title
         self.duration = duration
+        self.channel = channel
         # Where it comes from, so `catt resume` can go on with the rest.
         self.playlist_id = playlist_id
         self.url = url or "https://www.youtube.com/watch?v={}".format(video_id)
@@ -124,7 +126,13 @@ def fetch_entries(playlist_id, video_id=None, browser=None, limit=MAX_ENTRIES):
         reason = str(error).removeprefix("ERROR: ") if error else "it is empty"
         raise RuntimeError(reason)
     entries = [
-        Entry(e["id"], e.get("title"), e.get("duration"), playlist_id)
+        Entry(
+            e["id"],
+            e.get("title"),
+            e.get("duration"),
+            playlist_id,
+            channel=e.get("channel") or e.get("uploader"),
+        )
         for e in data["entries"]
         if e
         and e.get("id")
