@@ -20,6 +20,7 @@ import tempfile
 import time
 from urllib.parse import urlparse
 
+from .hq_stream import _remove_stale_dirs
 from .remote_stream import USER_AGENT
 
 BROWSERS = (
@@ -86,6 +87,7 @@ def media_kind(url, mime):
 class _Browser:
     def __init__(self, path):
         # Named and marked as the others, so one left behind is removed later.
+        _remove_stale_dirs()
         self._profile = tempfile.mkdtemp(prefix="catt-hq-")
         with open(os.path.join(self._profile, "catt.pid"), "w") as f:
             f.write(str(os.getpid()))
