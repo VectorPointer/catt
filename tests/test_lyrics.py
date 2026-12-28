@@ -150,6 +150,32 @@ class TestCaptions(unittest.TestCase):
         captions.set_mode("karaoke")
         self.assertEqual(captions.get_mode(), "karaoke")
 
+    def test_the_device_does_not_choose_the_track(self):
+        status = SimpleNamespace(content_id="u", current_subtitle_tracks=[1])
+        cst = mock.Mock(cc_name="TV", media_status=status)
+        shown = captions.Captions(cst)
+
+        def disable():
+            status.current_subtitle_tracks = []
+            shown.new_media_status(status)
+
+        cst.disable_subtitle.side_effect = disable
+        with mock.patch.object(captions, "SETTLE_TIME", 0.8):
+            shown.show("u", [captions.text_track(1, "u", "x")])
+            shown.settle(None)
+            time.sleep(0.9)
+        cst.disable_subtitle.assert_called_once_with()
+        self.assertEqual(json.loads(captions.info_path().read_text())["active"], [])
+
+    def test_track_names(self):
+        for name, expected in (
+            ("[ja-8yztapuhZMQ] Japanese - Japanese", "Japanese"),
+            ("[es] Spanish - Forced", "Spanish - Forced"),
+            ("[es] ", "es"),
+            ("Lyrics", "Lyrics"),
+        ):
+            self.assertEqual(captions.track_name(name), expected)
+
     def test_published(self):
         def read():
             return json.loads(captions.info_path().read_text())

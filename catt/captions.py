@@ -9,6 +9,9 @@ choose (e.g. a desktop widget).
 
 import json
 import os
+import re
+import threading
+import time
 
 from . import instances
 from . import resume
@@ -19,6 +22,7 @@ MODES = ("auto", "under", "karaoke", "off")
 DEFAULT_MODE = "auto"
 
 LYRICS_TRACK = 1000
+SETTLE_TIME = 5
 TEXT_STYLE = {
     "backgroundColor": "#00000000",
     "foregroundColor": "#FFFFFFFF",
@@ -63,6 +67,15 @@ def text_track(track_id, url, name, language="und"):
     }
 
 
+def track_name(name):
+    """Of a YouTube track: '[ja-8yztapuhZMQ] Japanese - Japanese' -> 'Japanese'."""
+    match = re.match(r"\[(.*?)\] ?(.*)", name)
+    if not match:
+        return name
+    parts = match[2].split(" - ")
+    return parts[0] if len(set(parts)) == 1 and parts[0] else match[2] or match[1]
+
+
 def info_path():
     return instances.runtime_dir() / "now-playing.json"
 
@@ -74,6 +87,7 @@ class Captions:
         self._cst = cst
         self._content_id = None
         self._info = None
+        self._wanted = None
         cst.add_media_listener(self)
 
     def show(self, content_id, tracks=(), lyrics=None, full_screen=False):
@@ -123,12 +137,31 @@ class Captions:
             return False
         return True
 
+    def settle(self, wanted):
+        """Show just this track (None: none) at the start of a video: the device
+        turns on one by itself, and may take a moment to do it."""
+        self._wanted = wanted
+        content_id = self._content_id
+
+        def insist():
+            deadline = time.monotonic() + SETTLE_TIME
+            while time.monotonic() < deadline and self._content_id == content_id:
+                info, wanted = self._info, self._wanted
+                if not info or not info["tracks"]:
+                    return
+                if info["active"] != ([] if wanted is None else [wanted]):
+                    self.enable(wanted)
+                time.sleep(0.3)
+
+        threading.Thread(target=insist, daemon=True).start()
+
     def show_lyrics(self, wanted):
         """Turn the lyrics track on or off, leaving other subtitles alone."""
         if not self._info or not any(
             t["id"] == LYRICS_TRACK for t in self._info["tracks"]
         ):
             return
+        self._wanted = LYRICS_TRACK if wanted else None
         if wanted != (LYRICS_TRACK in self._info["active"]):
             self.enable(LYRICS_TRACK if wanted else None)
 

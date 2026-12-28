@@ -169,14 +169,13 @@ class Prepared(threading.Thread):
                 echo_warning("Could not show the lyrics: {}".format(e))
         hq = HQStream(*formats, stream.local_ip, self.port, duration=stream.duration)
         hq.start()
-        self.tracks = [
-            {**t, "trackContentId": hq.add_download(
-                "subs{}.vtt".format(t["trackId"]), t["trackContentId"]
-            )}
-            if t["trackContentType"] == "text/vtt"
-            else t
-            for t in (stream.media_info or {}).get("tracks", ())
-        ]  # fmt: skip
+        for track in (stream.media_info or {}).get("tracks", ()):
+            track = {**track, "name": captions.track_name(track["name"])}
+            if track["trackContentType"] == "text/vtt":
+                track["trackContentId"] = hq.add_download(
+                    "subs{}.vtt".format(track["trackId"]), track["trackContentId"]
+                )
+            self.tracks.append(track)
         if self.lyrics and self.lyrics.synced:
             url = hq.add_file("lyrics.vtt", lyrics.to_vtt(self.lyrics))
             self.tracks.append(
@@ -476,8 +475,10 @@ class QueuePlayer:
         self._captions.show(
             content_id, prepared.tracks, prepared.lyrics_kind, prepared.full_screen
         )
-        if self._show_lyrics:
-            self._captions.show_lyrics(self._mode == "under")
+        under = self._mode == "under" and any(
+            t["trackId"] == captions.LYRICS_TRACK for t in prepared.tracks
+        )
+        self._captions.settle(captions.LYRICS_TRACK if under else None)
         self._skipper = (
             sponsorblock.Skipper(prepared.segments) if prepared.segments else None
         )

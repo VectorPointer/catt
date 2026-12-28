@@ -675,8 +675,7 @@ def _cast(
             if hq_stream:
                 published = captions.Captions(cst)
                 published.show(content_id, media_info.get("tracks", ()))
-                if active_track is not None and not published.enable(active_track):
-                    echo_warning("Could not show the subtitles")
+                published.settle(active_track)
             if mark_watched:
                 _mark_watched(stream, mark_watched, background=True)
             # Show up in desktop media widgets / playerctl, and take their commands.
