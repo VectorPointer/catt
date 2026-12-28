@@ -574,6 +574,14 @@ class LyricsStream(HQStream):
         self.lyrics = lyrics
         self.info = info
         self.square = square
+        self._renderers = []
+        self._cancelled = False
+
+    def cancel(self):
+        """Stop drawing, from another thread: `start` fails then."""
+        self._cancelled = True
+        for renderer in list(self._renderers):
+            renderer.kill()
 
     @property
     def description(self):
@@ -641,7 +649,7 @@ class LyricsStream(HQStream):
         frames = math.ceil(self.duration * FPS)
         gop = FPS * SEGMENT_SECONDS
         size = math.ceil(frames / RENDERERS / gop) * gop
-        names, renderers = [], []
+        names, renderers = [], self._renderers
         for start in range(0, frames, size):
             names.append("part{}.mp4".format(start))
             cmd = [
@@ -664,6 +672,9 @@ class LyricsStream(HQStream):
                     cmd, stderr=subprocess.PIPE, preexec_fn=_low_priority_child
                 )
             )
+        if self._cancelled:
+            # Perhaps before all of them were there to be killed.
+            self.cancel()
         error = None
         for renderer in renderers:
             _, stderr = renderer.communicate()

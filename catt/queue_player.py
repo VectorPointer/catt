@@ -46,6 +46,8 @@ JOIN_BEFORE = 45
 JOIN_LIMIT = 12
 # Skipping a segment that ends this close to the end of the video ends it.
 END_MARGIN = 3
+# Seconds left of a song for its lyrics to matter less than having the next one.
+SWAP_FIRST = 45
 # Without news from the device this long after the end, take it as ended.
 OVERDUE = 15
 
@@ -66,6 +68,11 @@ class Prepared(threading.Thread):
         # Whether it is a song, and it has a video: None if not known.
         self.is_song = self.has_video = None
         self.full_screen = False
+        # Don't wait for the lyrics to be drawn: the video, then.
+        self.quick = False
+        # They are being drawn, which takes long; the rest is known.
+        self.drawing = False
+        self._drawn = None
         self._mode = lyrics_mode
         self._base = base
         self.hq = None
@@ -154,7 +161,7 @@ class Prepared(threading.Thread):
 
     def _start_stream(self, formats):
         stream = self.stream
-        if self.wants_full_screen(self._mode):
+        if self.wants_full_screen(self._mode) and not self.quick:
             video, audio = formats
             hq = lyrics.LyricsStream(
                 self.lyrics,
@@ -164,13 +171,18 @@ class Prepared(threading.Thread):
                 self.port,
                 square=video.get("width") == video.get("height"),
             )
+            with self._lock:
+                self._drawn = hq
+                self.drawing = not self._cancelled
             try:
+                if self._cancelled:
+                    raise FormatError("cancelled")
                 hq.start()
                 self.full_screen = True
                 return hq
             except (FormatError, OSError) as e:
                 hq.stop()
-                if self._base:
+                if self._base or self._cancelled:
                     raise
                 echo_warning("Could not show the lyrics: {}".format(e))
         hq = HQStream(*formats, stream.local_ip, self.port, duration=stream.duration)
@@ -225,6 +237,8 @@ class Prepared(threading.Thread):
             self._cancelled = True
             if self.hq:
                 self.hq.stop()
+            elif self._drawn:
+                self._drawn.cancel()
 
 
 class _LoadListener:
@@ -320,6 +334,13 @@ class QueuePlayer:
         try:
             while True:
                 outcome = self._play(current, first)
+                if outcome == "quick":
+                    # The one with the lyrics takes over once it is ready.
+                    self._drop_swap()
+                    self._swap = current
+                    entry = self.queue.current
+                    current = self._prepare(lambda: entry, current, quick=True)
+                    continue
                 content_id = current.stream and self._url(current)
                 if outcome == "failed":
                     failures += 1
@@ -377,12 +398,13 @@ class QueuePlayer:
         if old:
             old.stop()
 
-    def _prepare(self, get_entry, base=None):
+    def _prepare(self, get_entry, base=None, quick=False):
         ports = {p.port for p in self._streams if p.port}
         prepared = Prepared(
             get_entry, self._cast_info, self._ytdl_options, self._sb_actions, ports,
             self._mode, base,
         )  # fmt: skip
+        prepared.quick = quick
         prepared.start()
         return prepared
 
@@ -432,7 +454,8 @@ class QueuePlayer:
 
     def _play(self, prepared, first):
         """Cast a video and follow it. Returns how it ended: "finished", "next",
-        "previous", "failed" or "stopped" (don't go on)."""
+        "previous", "failed", "stopped" (don't go on) or "quick" (it didn't start:
+        better play its video while the lyrics are drawn)."""
         entry = self.queue.current
         self._command = None
         swapped_at, self._swap_position = self._swap_position, None
@@ -444,6 +467,8 @@ class QueuePlayer:
             if reason:
                 prepared.stop()
                 return reason
+            if prepared.drawing and not prepared.ready.is_set():
+                return "quick"
         if prepared.error:
             return "failed"
         stream, hq = prepared.stream, prepared.hq
@@ -775,6 +800,10 @@ class QueuePlayer:
             swap.stop()
             self._swap = None
             return False
+        if swap.full_screen == prepared.full_screen:
+            # It could not be drawn after all.
+            self._drop_swap()
+            return False
         if not swap.complete or self.cst.has(swap):
             return False
         if self._preload and self.cst.has(self._preload):
@@ -821,6 +850,9 @@ class QueuePlayer:
                 if self._preload.entry and self._preload_failures < MAX_FAILURES:
                     self.queue.drop(self._preload.entry)
                     self._preload = None
+            return
+        if self._swap and not self._swap.ready.is_set() and remaining > SWAP_FIRST:
+            # One thing at a time: the lyrics of this one are being drawn.
             return
         if self._preload_failures >= MAX_FAILURES or not prepared.complete:
             return

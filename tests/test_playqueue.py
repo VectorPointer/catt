@@ -173,7 +173,7 @@ class FakePrepared:
     stopped = []
     made = 0
     hq = None
-    is_song = has_lyrics_track = False
+    is_song = has_lyrics_track = drawing = quick = False
 
     def __init__(self, get_entry, *args):
         self.get_entry, self.entry, self.error = get_entry, None, None
@@ -297,6 +297,39 @@ class TestPlayer(unittest.TestCase):
         # On the first one there is nothing before.
         self.player.request("previous")
         self.wait(lambda: self.cast.seeks == [0, 0])
+
+    def test_does_not_wait_for_the_lyrics(self):
+        """The video plays until they are drawn; skipping it stops drawing them."""
+        slow = []
+
+        class Drawn(FakePrepared):
+            def start(self):
+                super().start()
+                self.full_screen = not self.quick
+                if self.quick:
+                    self.stream.video_url += "-video"
+                elif self.entry:
+                    self.drawing = True
+                    self.ready.clear()
+                    slow.append(self)
+
+        self.mode = "karaoke"
+        with mock.patch.object(queue_player, "Prepared", Drawn):
+            self.play(PlayQueue(entries(A, B, C)), show_lyrics=True)
+            self.wait_loaded(A + "-video")
+            self.cast.at(4)
+            time.sleep(0.05)
+            slow[0].ready.set()
+            self.wait_loaded(A + "-video", A)
+            self.assertAlmostEqual(self.cast.loaded[-1][1], 4, delta=1)
+            self.player.request("next")
+            self.wait_loaded(A + "-video", A, B + "-video")
+            self.player.request("next")
+            self.wait_loaded(A + "-video", A, B + "-video", C + "-video")
+            self.assertIn(B, FakePrepared.stopped)
+            self.cast.finish("CANCELLED")
+            self.wait_end()
+        self.assertIsNone(self.error)
 
     def test_going_back_reuses_the_streams(self):
         class WithStream(FakePrepared):
