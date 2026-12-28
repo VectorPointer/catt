@@ -149,7 +149,7 @@ def pick(tracks, prefs, allow_off=False):
     return False, None
 
 
-def probe(path):
+def probe(path, options=()):
     """ffprobe's view of the file's streams and format, or None."""
     if not shutil.which("ffprobe"):
         return None
@@ -157,7 +157,7 @@ def probe(path):
         out = subprocess.run(
             [
                 "ffprobe", "-v", "error", "-print_format", "json",
-                "-show_streams", "-show_format", str(path),
+                "-show_streams", "-show_format", *options, str(path),
             ],
             capture_output=True, check=True, timeout=60,
         ).stdout  # fmt: skip
@@ -201,6 +201,19 @@ class Plan:
     direct: bool = True
     scale_to: Optional[tuple] = None
     warnings: List[str] = field(default_factory=list)
+    # Where the sound is, if it is not with the video, and the options to read it.
+    audio_path: Optional[str] = None
+    audio_args: List[str] = field(default_factory=list)
+
+    def add_audio(self, path, info, args):
+        """Take the sound from another file."""
+        streams = (info or {}).get("streams") or []
+        sounds = [s for s in streams if s.get("codec_type") == "audio"]
+        if sounds:
+            self.audio = Track.from_stream(sounds[0], 1)
+            self.audios = [self.audio]
+            self.copy_audio = _can_copy_audio(self.audio)
+            self.audio_path, self.audio_args = path, args
 
     @property
     def burn_subs(self):
@@ -243,8 +256,14 @@ class Plan:
         return " + ".join(parts)
 
 
-def make_plan(path, info, audio_pref=None, subs_pref=None, external_subs=False):
-    """Decide how to cast a local video file.
+def _can_copy_audio(audio):
+    return audio is None or (audio.codec == "aac" and audio.channels <= 2)
+
+
+def make_plan(path, info, audio_pref=None, subs_pref=None, external_subs=False,
+              container=None):  # fmt: skip
+    """Decide how to cast a local video file. `container`: its real extension, if
+    the path may lack it.
 
     Returns None if it isn't a video ffprobe understands (images, audio files),
     which are then cast as they are.
@@ -317,9 +336,9 @@ def make_plan(path, info, audio_pref=None, subs_pref=None, external_subs=False):
     vp9_ok = video.get("codec_name") in ("vp8", "vp9") and scale_to is None
     burn = sub is not None and sub.is_image
     copy_video = h264_ok and not burn
-    copy_audio = audio is None or (audio.codec == "aac" and audio.channels <= 2)
+    copy_audio = _can_copy_audio(audio)
 
-    ext = Path(path).suffix.lower()
+    ext = Path(path).suffix.lower() if container is None else container
     direct_audio = audio is None or (
         audio.codec in ("aac", "mp3", "opus", "vorbis") and audio.channels <= 2
     )
@@ -372,6 +391,16 @@ class LocalStream(HQStream):
     def _wait_until_available(self):
         pass
 
+    def _input_args(self):
+        """ffmpeg options to read the video."""
+        return []
+
+    def _inputs(self):
+        args = [*self._input_args(), "-i", self.plan.path]
+        if self.plan.audio_path:
+            args += [*self.plan.audio_args, "-i", self.plan.audio_path]
+        return args
+
     def _encoders(self):
         if self.plan.copy_video:
             return ["copy"]
@@ -406,7 +435,7 @@ class LocalStream(HQStream):
                 "-filter_hw_device",
                 "va",
             ]
-        args += ["-i", plan.path]
+        args += self._inputs()
 
         filters = []
         if encoder == "vaapi":
@@ -447,10 +476,11 @@ class LocalStream(HQStream):
     def _ffmpeg_args(self):
         args = self._video_args(self._encoder)
         if self._encoder == "copy":
-            args = ["-i", self.plan.path] + args
+            args = self._inputs() + args
         audio = self.plan.audio
         if audio is not None:
-            args += ["-map", "0:{}".format(audio.index)]
+            source = 1 if self.plan.audio_path else 0
+            args += ["-map", "{}:{}".format(source, audio.index)]
             if self.plan.copy_audio:
                 args += ["-c:a", "copy"]
             else:

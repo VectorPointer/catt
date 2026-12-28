@@ -39,8 +39,22 @@ their videos, add `--sponsorblock` (see below).
 
 It needs `ffmpeg` and keeps running while it serves the stream (stopping catt
 stops playback). Downloads are fetched in parallel chunks, so a long video is
-ready in seconds to a minute. Sites without separate HD tracks fall back to the
-best combined format.
+ready in seconds to a minute.
+
+### Other websites (`-H`)
+
+`-H` works with any site that yt-dlp supports, not only YouTube. If the
+Chromecast can play the site's file by itself, it does; otherwise (HLS, separate
+audio, other codecs, files that need certain headers) ffmpeg relays it,
+converting only what is needed. Live streams work too: only the last 90 seconds
+are kept, and they can't be resumed.
+
+If yt-dlp doesn't know the page, catt looks in it for a video: the one it
+declares to search engines or social networks, its `<video>` tags, its player's
+scripts or an embedded player. It doesn't run the page's JavaScript, so videos
+that only appear after pressing play may not be found. When a page declares a
+better version of the same video, that one is used. Videos protected with DRM
+can't be cast.
 
 ### YouTube playlists and recommendations (`-H`, `--autoplay`)
 

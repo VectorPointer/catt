@@ -116,6 +116,30 @@ def _die_with_parent():
         pass
 
 
+def kill_with_us(process):
+    """Kill a process if catt is killed outright. _die_with_parent is not enough: an
+    AppArmor profile for ffmpeg makes the kernel forget it, and a live stream would be
+    downloaded forever. A shell waits for its input to close, which happens however
+    catt ends. Returns it: it has to be kept, and killed once the process ends."""
+    try:
+        return subprocess.Popen(
+            [
+                "sh", "-c",
+                # Not another process that got its number after it ended.
+                'read -r _; [ "$(cat "/proc/$1/comm" 2>/dev/null)" = ffmpeg ] '
+                '&& kill -9 "$1"',
+                "sh", str(process.pid),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            # Ctrl+C is for catt.
+            start_new_session=True,
+        )  # fmt: skip
+    except OSError:
+        return None
+
+
 def _remove_stale_dirs():
     """Remove remux dirs left behind by catt processes that were killed."""
     for path in glob.glob(os.path.join(tempfile.gettempdir(), "catt-hq-*")):
@@ -265,6 +289,9 @@ class _HLSFileHandler(SimpleHTTPRequestHandler):
 class HQStream:
     """Remuxes a video/audio format pair into HLS and serves it on the LAN."""
 
+    # Whether it has no end: then it can't be waited for.
+    live = False
+
     def __init__(self, video_format, audio_format, local_ip, port, duration=None):
         if not shutil.which("ffmpeg"):
             raise CattUserError("High quality casting requires ffmpeg to be installed")
@@ -276,6 +303,7 @@ class HQStream:
         self._dir = None
         self._servers = []
         self._ffmpeg = None
+        self._watcher = None
         self._stderr = None
         self._proxy = None
         # Functions that get a file ready before it is served, by its name.
@@ -388,6 +416,10 @@ class HQStream:
             "-bsf:v", "h264_mp4toannexb,dump_extra=freq=keyframe",
         ]  # fmt: skip
 
+    def _hls_args(self):
+        """How much of the stream is kept: all of it."""
+        return ["-hls_playlist_type", "event"]
+
     def _ffmpeg_error(self):
         self._stderr.seek(0)
         err = self._stderr.read().decode(errors="replace").strip()
@@ -419,7 +451,7 @@ class HQStream:
             *self._ffmpeg_args(),
             "-f", "hls",
             "-hls_time", str(SEGMENT_SECONDS),
-            "-hls_playlist_type", "event",
+            *self._hls_args(),
             "-hls_segment_filename", os.path.join(self._dir, "s%05d.ts"),
             playlist,
         ]  # fmt: skip
@@ -429,6 +461,7 @@ class HQStream:
         self._ffmpeg = subprocess.Popen(
             cmd, stderr=self._stderr, preexec_fn=_die_with_parent
         )
+        self._watcher = kill_with_us(self._ffmpeg)
 
         deadline = time.monotonic() + READY_TIMEOUT
         while time.monotonic() < deadline:
@@ -460,6 +493,8 @@ class HQStream:
         the progress so far shows it won't (e.g. a long video being converted),
         so playback doesn't wait for nothing.
         """
+        if self.live:
+            return True
         started = time.monotonic()
         deadline = started + timeout
         while self._ffmpeg.poll() is None:
@@ -496,6 +531,10 @@ class HQStream:
                 self._ffmpeg.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self._ffmpeg.kill()
+        if self._watcher:
+            self._watcher.kill()
+            self._watcher.communicate()
+            self._watcher = None
         for server in self._servers:
             server.shutdown()
             server.server_close()

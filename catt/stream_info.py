@@ -229,6 +229,9 @@ class StreamInfo:
             return self._info.get("duration")
         return None
 
+    def cookies_for(self, url):
+        return self._ydl.cookiejar.get_cookie_header(url) or None
+
     @property
     def hq_formats(self):
         """(video, audio) format pair for high quality remuxed casting, or None."""

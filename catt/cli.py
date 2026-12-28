@@ -28,6 +28,7 @@ from .discovery import get_cast_infos
 from .error import CastError
 from .error import CattUserError
 from .error import CliError
+from .error import ExtractionError
 from .hq_stream import FULL_REMUX_WAIT
 from .hq_stream import HLS_CONTENT_TYPE
 from .hq_stream import HLS_MEDIA_INFO
@@ -46,6 +47,8 @@ from .playqueue import MIX_ENTRIES
 from .playqueue import PlaylistLink
 from .playqueue import PlayQueue
 from .queue_player import QueuePlayer
+from .remote_stream import RemoteStream
+from . import remote_stream
 from . import captions
 from . import instances
 from . import resume as resume_store
@@ -424,6 +427,63 @@ def _prepare_hls(hq_stream, verb):
         )
 
 
+def _search_page(settings, url, options, error):
+    """Look in a page that yt-dlp doesn't support for a video that it does."""
+    click.echo("Looking for a video in the page...")
+    title, found = remote_stream.find_media(url)
+    options = dict(options)
+    # The site may only serve it to its own pages.
+    options["ytdl_options"] = {
+        "quiet": True,
+        "no_warnings": True,
+        "logger": _NoLogger(),
+        **dict(options["ytdl_options"] or {}),
+        "http_headers": {"Referer": url},
+    }
+    for candidate in found:
+        try:
+            return (
+                title,
+                *setup_cast(
+                    settings["selected_device"], video_url=candidate, **options
+                ),
+            )
+        except (ExtractionError, FormatError):
+            continue
+    raise error
+
+
+class _NoLogger:
+    def debug(self, message):
+        pass
+
+    info = warning = error = debug
+
+
+def _relay(stream, page_url):
+    """How to cast a video without separate HD tracks: (a stream served from here,
+    None), or (None, its URL) if the device can play it by itself."""
+    info = stream.info
+    formats = info and remote_stream.pick_formats(info)
+    if not formats:
+        return None, None
+    fail_if_no_ip(stream.local_ip)
+    args = stream.local_ip, stream.port, stream.cookies_for
+    try:
+        relay = RemoteStream(info, formats, *args)
+        better = remote_stream.better_file(page_url, relay)
+        if better:
+            relay = RemoteStream(info, (better, None), *args)
+    except ValueError:
+        # Not a video, or ffprobe can't read it: let the device try.
+        return None, None
+    if relay.plan.direct:
+        click.echo("Casting {}.".format(relay.description))
+        return None, relay.url_of_video
+    _prepare_hls(relay, "Converting" if relay.plan.converts else "Remuxing")
+    return relay, None
+
+
 def _cast(
     settings,
     video_url: str,
@@ -484,15 +544,23 @@ def _cast(
         return
     controller = "default" if force_default or ytdl_option or hq else None
     playlist_playback = False
+    remote_url = None
     st_thr = su_thr = subs = hq_stream = None
-    cst, stream = setup_cast(
-        settings["selected_device"],
-        video_url=video_url,
+    options = dict(
         prep="app",
         controller=controller,
         ytdl_options=ytdl_option,
         stream_type=stream_type,
     )
+    try:
+        cst, stream = setup_cast(
+            settings["selected_device"], video_url=video_url, **options
+        )
+    except ExtractionError as e:
+        if not hq:
+            raise
+        page_title, cst, stream = _search_page(settings, video_url, options, e)
+        title = title or page_title
     media_is_image = stream.guessed_content_category == "image"
     local_or_remote = "local" if stream.is_local_file else "remote"
 
@@ -563,15 +631,15 @@ def _cast(
             )
             _prepare_hls(hq_stream, "Remuxing")
         else:
-            # Most sites serve muxed formats only: that's fine, not an error.
-            click.echo("No separate HD tracks, casting the best combined format.")
+            hq_stream, remote_url = _relay(stream, video_url)
 
     key = resume_key(stream, video_url)
     # A link to a moment (YouTube's &t=610s) wins over the saved position.
     if seek_to is None and not playlist_playback and stream.start_time:
         seek_to = stream.start_time
         click.echo("Starting at {} (from the link).".format(human_time(int(seek_to))))
-    if resume and seek_to is None and not playlist_playback:
+    live = hq_stream is not None and hq_stream.live
+    if resume and seek_to is None and not playlist_playback and not live:
         seek_to = resume_store.get_position(key)
         if seek_to:
             click.echo("Resuming at {}.".format(human_time(int(seek_to))))
@@ -655,16 +723,20 @@ def _cast(
                     title=title or stream.video_title,
                     content_type=HLS_CONTENT_TYPE,
                     thumb=stream.video_thumbnail,
-                    current_time=seek_to or 0,
-                    stream_type="BUFFERED",
+                    current_time=None if hq_stream.live else seek_to or 0,
+                    stream_type="LIVE" if hq_stream.live else "BUFFERED",
                     media_info=media_info,
                 )
             elif cst.info_type == "url":
-                content_id = stream.video_url
+                content_id = remote_url or stream.video_url
                 cst.play_media_url(
                     content_id,
                     title=title or stream.video_title,
-                    content_type=stream.guessed_content_type,
+                    content_type=(
+                        remote_stream.content_type(remote_url)
+                        if remote_url
+                        else stream.guessed_content_type
+                    ),
                     subtitles=subs.url if subs else None,
                     thumb=stream.video_thumbnail,
                     current_time=seek_to,
