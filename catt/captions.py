@@ -88,16 +88,21 @@ class Captions:
         self._content_id = None
         self._info = None
         self._wanted = None
+        self._lyrics_track = None
         cst.add_media_listener(self)
 
-    def show(self, content_id, tracks=(), lyrics=None, full_screen=False):
-        """`lyrics`: "synced", "plain", "none" (not found) or None (not a song)."""
+    def show(self, content_id, tracks=(), lyrics=None, full_screen=False,
+             lyrics_track=None):  # fmt: skip
+        """`lyrics`: "synced", "plain", "none" (not found) or None (not a song).
+        `lyrics_track`: which of the tracks are the lyrics."""
+        self._lyrics_track = lyrics_track
         self._content_id = content_id
         self._info = {
             "pid": os.getpid(),
             "device": self._cst.cc_name,
             "lyrics": lyrics,
             "full_screen": full_screen,
+            "lyrics_track": lyrics_track,
             "tracks": [{"id": t["trackId"], "name": t["name"]} for t in tracks],
             "active": self._active(self._cst.media_status),
         }
@@ -158,12 +163,12 @@ class Captions:
     def show_lyrics(self, wanted):
         """Turn the lyrics track on or off, leaving other subtitles alone."""
         if not self._info or not any(
-            t["id"] == LYRICS_TRACK for t in self._info["tracks"]
+            t["id"] == self._lyrics_track for t in self._info["tracks"]
         ):
             return
-        self._wanted = LYRICS_TRACK if wanted else None
-        if wanted != (LYRICS_TRACK in self._info["active"]):
-            self.enable(LYRICS_TRACK if wanted else None)
+        self._wanted = self._lyrics_track if wanted else None
+        if wanted != (self._lyrics_track in self._info["active"]):
+            self.enable(self._wanted)
 
     def clear(self):
         """Nothing is being cast by this process any more."""

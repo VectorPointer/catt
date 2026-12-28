@@ -184,7 +184,7 @@ class TestCaptions(unittest.TestCase):
         cst = mock.Mock(cc_name="TV", media_status=status)
         shown = captions.Captions(cst)
         track = captions.text_track(captions.LYRICS_TRACK, "u", "Lyrics")
-        shown.show("u", [track], "synced")
+        shown.show("u", [track], "synced", lyrics_track=captions.LYRICS_TRACK)
         shown.show_lyrics(True)
         cst.enable_subtitle.assert_called_once_with(captions.LYRICS_TRACK)
         status.current_subtitle_tracks = [captions.LYRICS_TRACK]

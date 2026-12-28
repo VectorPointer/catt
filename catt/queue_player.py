@@ -270,7 +270,8 @@ class QueuePlayer:
         # The current video being prepared again, for another lyrics mode.
         self._swap = None
         self._swap_position = None
-        # The mode changed too late for the next video.
+        self._swap_given = False
+        # A video that the device already had when the mode changed.
         self._outdated = None
         self._listener = _LoadListener()
         cst.add_media_listener(self._listener)
@@ -469,7 +470,7 @@ class QueuePlayer:
                 'Playing "{}" on "{}"...'.format(stream.video_title, self.cst.cc_name)
             )
         self._listener.failed.clear()
-        self.cst.load(
+        loaded = self.cst.load(
             prepared,
             position,
             join=self._can_join(prepared),
@@ -479,6 +480,7 @@ class QueuePlayer:
             stream_type="BUFFERED" if hq else stream.stream_type,
             media_info=prepared.media_info,
         )
+        self._swap_given = False
         old, self._playing = self._playing, prepared
         try:
             outcome = self._wait_until_playing(content_id)
@@ -490,14 +492,21 @@ class QueuePlayer:
             return outcome
         if self._on_playing and swapped_at is None:
             self._on_playing(stream)
+        tracks, lyrics_track = self.cst.tracks_of(prepared)
+        if not prepared.has_lyrics_track:
+            lyrics_track = None
         self._captions.show(
             content_id,
-            prepared.tracks if self.cst.shows_tracks_of(prepared) else (),
+            tracks,
             prepared.lyrics_kind,
             prepared.full_screen,
+            lyrics_track=lyrics_track,
         )
-        under = self._mode == "under" and prepared.has_lyrics_track
-        self._captions.settle(captions.LYRICS_TRACK if under else None)
+        if loaded:
+            self._captions.settle(lyrics_track if self._mode == "under" else None)
+        elif self._mode == "under":
+            # The subtitles chosen for the previous video are kept.
+            self._captions.show_lyrics(True)
         self._skipper = (
             sponsorblock.Skipper(prepared.segments) if prepared.segments else None
         )
@@ -595,6 +604,10 @@ class QueuePlayer:
                 self._wake.wait(POLL_INTERVAL)
                 self._wake.clear()
                 now = time.monotonic()
+                if self._swap and self.cst.reached(self._swap):
+                    self._swap_position = position
+                    outcome = "swap"
+                    return outcome
                 status = self.cst.media_status
                 state = status.player_state
                 ours = status.content_id == content_id
@@ -662,7 +675,7 @@ class QueuePlayer:
                 if self._show_lyrics:
                     self._check_mode(prepared)
                     # Loading it while paused would resume playback.
-                    if state == "PLAYING" and self._swap_ready():
+                    if state == "PLAYING" and self._swap_ready(prepared):
                         self._swap_position = position
                         outcome = "swap"
                         return outcome
@@ -704,25 +717,21 @@ class QueuePlayer:
                     continue
                 near.stop()
                 setattr(self, name, None)
+        if self._swap and self.cst.has(self._swap):
+            self._outdated = self._swap
+            return
         self._drop_swap()
         if prepared.wants_full_screen(mode) != prepared.full_screen:
             # The other one goes on playing until this is ready.
             entry = self.queue.current
             self._swap = self._prepare(lambda: entry, prepared)
         elif not prepared.full_screen:
-            if (
-                mode == "under"
-                and prepared.has_lyrics_track
-                and not self.cst.shows_tracks_of(prepared)
-            ):
-                # The device only takes subtitles when it loads something.
-                self._swap = prepared
-            else:
-                self._captions.show_lyrics(mode == "under")
+            self._captions.show_lyrics(mode == "under")
 
     def _drop_swap(self):
         swap, self._swap = self._swap, None
-        if swap and swap is not self._playing:
+        self._swap_given = False
+        if swap:
             swap.stop()
 
     def _can_join(self, prepared):
@@ -732,8 +741,6 @@ class QueuePlayer:
             and prepared.complete
             and prepared.hq.succeeded
             and (prepared.stream.duration or 0) <= LONG_VIDEO
-            # Subtitles can't be added later.
-            and not (self._mode == "under" and prepared.has_lyrics_track)
         )
 
     def _join_next(self):
@@ -748,7 +755,9 @@ class QueuePlayer:
         if remaining < JOIN_LIMIT or not self.queue.has_next:
             self.cst.finish()
 
-    def _swap_ready(self):
+    def _swap_ready(self, prepared):
+        """Whether to load the other version of the current video. If possible, it is
+        added to the stream instead: see `reached`."""
         swap = self._swap
         if not swap or not swap.ready.is_set():
             return False
@@ -757,7 +766,17 @@ class QueuePlayer:
             swap.stop()
             self._swap = None
             return False
-        return swap.complete
+        if not swap.complete or self.cst.has(swap):
+            return False
+        if self._preload and self.cst.has(self._preload):
+            # Too late: the device already has the end of this one.
+            self._drop_swap()
+            return False
+        if not self._swap_given and self._can_join(swap):
+            self._swap_given = True
+            if self.cst.replace(prepared, swap):
+                return False
+        return True
 
     @staticmethod
     def _intro_end(prepared):

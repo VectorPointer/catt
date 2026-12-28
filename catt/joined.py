@@ -7,6 +7,13 @@ optionally mixed with the end of the current one (see Transition).
 JoinedCast stands between the QueuePlayer and the device, and makes each video look
 like it was loaded on its own: its URL, its position and its end.
 
+It is told of what comes next only half a minute before (see AHEAD), so until then it
+can still change: a video can be replaced by another version of itself, e.g. with the
+lyrics, without stopping.
+
+Subtitles are part of the stream too, for the same reason: the device only accepts
+separate subtitle files when it loads something.
+
 The playlist has no known duration, so the device treats it as a live stream, and
 other apps (Google Home...) can't show how much is left.
 """
@@ -15,6 +22,7 @@ import array
 import functools
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,14 +32,30 @@ import time
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
+import requests
+
+from . import captions
 from .error import FormatError
 from .hq_stream import HLS_CONTENT_TYPE
+from .hq_stream import HLS_MEDIA_INFO
 from .hq_stream import _die_with_parent
 from .hq_stream import _HLSFileHandler
 
 # A seek is only trusted to have worked if it lands this close, this soon.
 SEEK_TOLERANCE = 8
 SEEK_TIMEOUT = 6
+# How much of the stream the device is given in advance. It downloads some 10 seconds
+# ahead, and looks for news every few seconds.
+AHEAD = 24
+# It can't jump to the very end of what it has been given.
+SEEK_EDGE = 10
+PUMP_INTERVAL = 0.5
+# Subtitle tracks of the stream: the lyrics, and as many languages as this.
+LYRICS_SLOT = 0
+SUBTITLE_SLOTS = 8
+SLOT_NAME = "catt{}"
+# The device shows them a bit late.
+SUBTITLE_LEAD = 0.2
 BUSY = ("PLAYING", "PAUSED", "BUFFERING")
 
 AAC_FRAME = 1024
@@ -47,10 +71,10 @@ MAX_CROSSFADE = 12
 MAX_SILENCE = 12
 
 
-def read_playlist(folder):
+def read_playlist(folder, name="index.m3u8"):
     """The segments of an HLS stream: [(start, duration, path)]."""
     segments, start, duration = [], 0.0, None
-    with open(os.path.join(folder, "index.m3u8")) as f:
+    with open(os.path.join(folder, name)) as f:
         for line in f:
             line = line.strip()
             if line.startswith("#EXTINF:"):
@@ -164,7 +188,7 @@ class Track:
         if self.end - self.start < 20:
             # Nothing would be left of it.
             self.start, self.end = 0.0, self.length
-        self.rate = None
+        self.rate = self.pts = None
         # The segments from this one on are held back until there is a transition.
         self.tail = _at(self.segments, max(0, self.end - 0.05)) + 1
         self.mix = 0
@@ -172,6 +196,17 @@ class Track:
             self._trim_silence()
             self.mix = mix
             self.tail = max(1, _at(self.segments, self.end - mix))
+
+    def add_to(self, items, first, last, new=False):
+        """Add its segments to a list of items, after a discontinuity if `new`."""
+        if self.pts is None:
+            self.pts = _first_pts(self.segments[0][2])[0]
+        base = self.prepared.hq.url.rpartition("/")[0]
+        for start, duration, path in self.segments[first:last]:
+            url = "{}/{}".format(base, os.path.basename(path))
+            shown = [(self.prepared, start, 0, duration)]
+            items.append(_Item(duration, url, new, self.pts + start, shown))
+            new = False
 
     def _trim_silence(self):
         first = _at(self.segments, self.start)
@@ -187,18 +222,87 @@ class Track:
         self.end = min(self.end, max(found, self.end - MAX_SILENCE))
 
 
-class Transition:
-    """The end of a track mixed with the start of the next one, as HLS segments.
+class _Clip:
+    """A few seconds encoded to go from a stream to another, as HLS segments.
 
     It replaces the segments of both that it covers. Those before and after are
-    left as they are, so the sound must go on exactly where they cut it: the mix is
+    left as they are, so the sound must go on exactly where they cut it: it is
     aligned to their AAC frames.
     """
 
+    def __init__(self, folder, name):
+        self._folder = folder
+        self._name = name
+        # [(duration, file name)], and when the first one starts, for the decoder.
+        self.segments = []
+        self.pts = None
+        # Of the new stream: the first segment that is played as it is, and the
+        # position it has when the clip begins.
+        self.resume = None
+        self.origin = None
+
+    def _encode(self, tail, head, sound, rate, lead, frames, enters, fade, from_b,
+                duration):  # fmt: skip
+        """`tail`, `head`: segments with the video of each one. `sound`: samples,
+        from PREROLL_FRAMES before the start. `lead`: how much later than the video
+        the sound starts. `enters`: when the second video starts to be seen, from
+        its second `from_b`."""
+        pcm = os.path.join(self._folder, self._name + ".pcm")
+        if sys.byteorder == "big":
+            sound.byteswap()
+        with open(pcm, "wb") as f:
+            sound.tofile(f)
+        scale = (
+            "setpts=PTS-STARTPTS,fps={fps},scale={w}:{h}:force_original_aspect_ratio="
+            "decrease,pad={w}:{h}:-1:-1,setsar=1,format=yuv420p,settb=1/{fps}"
+        ).format(fps=MIX_FPS, w=MIX_SIZE[0], h=MIX_SIZE[1])
+        graph = (
+            "[0:v]{scale},tpad=stop_mode=clone:stop_duration=10,"
+            "trim=duration={until:.4f},fps={fps},settb=1/{fps}[a];"
+            "[1:v]{scale},trim=start={from_b:.4f},setpts=PTS-STARTPTS,"
+            "tpad=stop_mode=clone:stop_duration=2,fps={fps},settb=1/{fps}[b];"
+            "[a][b]xfade=transition=fade:duration={fade:.4f}:offset={enters:.4f},"
+            "trim=duration={duration:.4f},format=yuv420p[v]"
+        ).format(
+            scale=scale, fps=MIX_FPS, until=enters + fade + 0.1, from_b=max(0, from_b),
+            fade=fade, enters=max(0, enters), duration=duration,
+        )  # fmt: skip
+        path = os.path.join(self._folder, self._name)
+        _run(
+            [
+                "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                "-i", _concat(tail), "-i", _concat(head),
+                "-itsoffset", "{:.6f}".format(lead - PREROLL_FRAMES * AAC_FRAME / rate),
+                "-f", "s16le", "-ar", rate, "-ac", 2, "-i", pcm,
+                "-filter_complex", graph, "-map", "[v]", "-map", "2:a",
+                "-c:v", "libx264", "-preset", "superfast", "-crf", 20,
+                "-maxrate", "5M", "-bufsize", "10M", "-bf", 0,
+                "-profile:v", "high", "-level:v", "4.1",
+                "-g", MIX_FPS * 2, "-sc_threshold", 0,
+                "-c:a", "aac", "-b:a", "256k",
+                # The encoder's own delay is a frame more.
+                "-bsf:a", "noise=drop='lt(n,{0})+gte(n,{1})'".format(
+                    PREROLL_FRAMES + 1, PREROLL_FRAMES + 1 + frames
+                ),
+                "-f", "hls", "-hls_time", 6, "-hls_list_size", 0,
+                "-hls_segment_filename", path + "-%02d.ts", path + ".m3u8",
+            ]
+        )  # fmt: skip
+        os.unlink(pcm)
+        self.segments = [
+            (duration, os.path.basename(name))
+            for _, duration, name in read_playlist(self._folder, self._name + ".m3u8")
+        ]
+        self.pts = _first_pts(os.path.join(self._folder, self.segments[0][1]))[0]
+
+
+class Transition(_Clip):
+    """The end of a track mixed with the start of the next one."""
+
     def __init__(self, old, new, folder, name):
+        super().__init__(folder, name)
         seconds = min(old.mix, new.mix)
         tail = old.segments[old.tail :]
-        # Where the next one goes on by itself.
         self.resume = _at(new.segments, new.start + seconds) + 1
         if self.resume >= new.tail:
             raise FormatError("the next one is too short to be mixed")
@@ -211,8 +315,8 @@ class Transition:
         video_a, audio_a, _ = _first_pts(tail[0][2])
         video_b, audio_b, _ = _first_pts(head[0][2])
         video_c, audio_c, _ = _first_pts(new.segments[self.resume][2])
-        # The one after goes along, to have what follows the last frame.
         a = _decode_audio(before, rate)
+        # The one after goes along, to have what follows the last frame.
         b = _decode_audio(new.segments[first : self.resume + 1], rate)
 
         # In samples. a_start and b_end: where the segments around it are cut.
@@ -233,65 +337,16 @@ class Transition:
         mix = a[2 * (a_start - preroll) : 2 * (a_end - overlap)]
         mix.extend(self._fade(a, a_end - overlap, b, b_start, overlap))
         mix.extend(b[2 * (b_start + overlap) : 2 * (b_end + preroll)])
-        pcm = os.path.join(folder, name + ".pcm")
-        if sys.byteorder == "big":
-            mix.byteswap()
-        with open(pcm, "wb") as f:
-            mix.tofile(f)
-
         lead = audio_a - video_a
         # When the next one starts to be heard, and to be the one playing.
         enters = lead + (a_end - overlap - a_start) / rate
         self.switch = enters + overlap / rate / 2
-        # The position of the next one when this begins.
         self.origin = head[0][0] + audio_b - video_b + b_start / rate - enters
-        duration = length / rate + lead - (audio_c - video_c)
-        frames = length // AAC_FRAME
-        scale = (
-            "setpts=PTS-STARTPTS,fps={fps},scale={w}:{h}:force_original_aspect_ratio="
-            "decrease,pad={w}:{h}:-1:-1,setsar=1,format=yuv420p,settb=1/{fps}"
-        ).format(fps=MIX_FPS, w=MIX_SIZE[0], h=MIX_SIZE[1])
-        from_b = max(0, audio_b + b_start / rate - video_b)
-        graph = (
-            "[0:v]{scale},tpad=stop_mode=clone:stop_duration=10,"
-            "trim=duration={until:.4f},fps={fps},settb=1/{fps}[a];"
-            "[1:v]{scale},trim=start={from_b:.4f},setpts=PTS-STARTPTS,"
-            "tpad=stop_mode=clone:stop_duration=2,fps={fps},settb=1/{fps}[b];"
-            "[a][b]xfade=transition=fade:duration={fade:.4f}:offset={enters:.4f},"
-            "trim=duration={duration:.4f},format=yuv420p[v]"
-        ).format(
-            scale=scale, fps=MIX_FPS, until=enters + overlap / rate + 0.1, from_b=from_b,
-            fade=overlap / rate, enters=enters, duration=duration,
+        self._encode(
+            tail, head, mix, rate, lead, length // AAC_FRAME, enters, overlap / rate,
+            audio_b + b_start / rate - video_b,
+            length / rate + lead - (audio_c - video_c),
         )  # fmt: skip
-        _run(
-            [
-                "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
-                "-i", _concat(tail), "-i", _concat(head),
-                "-itsoffset", "{:.6f}".format(lead - preroll / rate),
-                "-f", "s16le", "-ar", rate, "-ac", 2, "-i", pcm,
-                "-filter_complex", graph, "-map", "[v]", "-map", "2:a",
-                "-c:v", "libx264", "-preset", "superfast", "-crf", 20,
-                "-maxrate", "5M", "-bufsize", "10M", "-bf", 0,
-                "-profile:v", "high", "-level:v", "4.1",
-                "-g", MIX_FPS * 2, "-sc_threshold", 0,
-                "-c:a", "aac", "-b:a", "256k",
-                # The encoder's own delay is a frame more.
-                "-bsf:a", "noise=drop='lt(n,{0})+gte(n,{1})'".format(
-                    PREROLL_FRAMES + 1, PREROLL_FRAMES + 1 + frames
-                ),
-                "-f", "hls", "-hls_time", 6, "-hls_list_size", 0,
-                "-hls_segment_filename", os.path.join(folder, name + "-%02d.ts"),
-                os.path.join(folder, name + ".m3u8"),
-            ]
-        )  # fmt: skip
-        os.unlink(pcm)
-        self.segments = []
-        with open(os.path.join(folder, name + ".m3u8")) as f:
-            for line in f:
-                if line.startswith("#EXTINF:"):
-                    self.segments.append([float(line[8:].split(",")[0])])
-                elif not line.startswith("#"):
-                    self.segments[-1].append(line.strip())
 
     @staticmethod
     def _fade(a, a_from, b, b_from, length):
@@ -315,10 +370,147 @@ class Transition:
         return result
 
 
-class _Part:
-    """A track in the playlist."""
+class Bridge(_Clip):
+    """From a video to another version of itself, at one of its segments. Their
+    sound is the same."""
 
-    def __init__(self, track, start, origin):
+    FADE = 0.6
+
+    def __init__(self, old, cut, new, folder, name):
+        super().__init__(folder, name)
+        position = old.segments[cut][0]
+        self.origin = position
+        self.resume = _at(new.segments, position + 2 * self.FADE) + 1
+        if self.resume >= len(new.segments):
+            raise FormatError("too late to change it")
+        first = _at(new.segments, position)
+        before = max(0, first - 1)
+        video_a, audio_a, rate = _first_pts(old.segments[cut][2])
+        video_b, audio_b, _ = _first_pts(new.segments[before][2])
+        video_c, audio_c, _ = _first_pts(new.segments[self.resume][2])
+        sound = _decode_audio(new.segments[before : self.resume + 1], rate)
+        lead = audio_a - video_a
+        start = position + lead - new.segments[before][0] - (audio_b - video_b)
+        start = round(start * rate / AAC_FRAME) * AAC_FRAME
+        end = round((audio_c - audio_b) * rate / AAC_FRAME) * AAC_FRAME
+        preroll = PREROLL_FRAMES * AAC_FRAME
+        if start < preroll or end <= start:
+            raise FormatError("too early to change it")
+        self._encode(
+            old.segments[cut : cut + 2], new.segments[first : self.resume],
+            sound[2 * (start - preroll) : 2 * (end + preroll)],
+            rate, lead, (end - start) // AAC_FRAME, 0, self.FADE,
+            position - new.segments[first][0],
+            (end - start) / rate + lead - (audio_c - video_c),
+        )  # fmt: skip
+
+
+class _Item:
+    """A segment of the stream."""
+
+    def __init__(self, duration, url, new, pts, shown):
+        self.duration = duration
+        self.url = url
+        # Whether it doesn't follow the previous one, for the decoder.
+        self.new = new
+        self.pts = pts
+        # What is on screen, for the subtitles: [(prepared, its position when the
+        # segment starts, from, to)], these in seconds since the segment starts.
+        self.shown = shown
+
+
+def _seconds(text):
+    result = 0.0
+    for part in text.replace(",", ".").split(":"):
+        result = result * 60 + float(part)
+    return result
+
+
+def parse_subtitles(text):
+    """The cues of a WebVTT or SRT file: [(start, end, text)]."""
+    cues = []
+    for block in re.split(r"\n\s*\n", text.replace("\r\n", "\n")):
+        match = re.search(r"([\d:.,]+) --> ([\d:.,]+)[^\n]*\n(.+)", block, re.S)
+        if match:
+            cues.append((_seconds(match[1]), _seconds(match[2]), match[3].strip()))
+    return cues
+
+
+class _Subtitles:
+    """The subtitles of the stream. Each track of the device (a slot) is for the
+    lyrics or for a language, whatever the video."""
+
+    def __init__(self):
+        self._slots = {}
+        self._cues = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def tracks(prepared):
+        for track in prepared.tracks:
+            if track["trackId"] == captions.LYRICS_TRACK:
+                yield track, track["name"]
+            elif track.get("trackContentType") == "text/vtt":
+                yield track, track["name"]
+
+    def slot(self, track):
+        if track["trackId"] == captions.LYRICS_TRACK:
+            return LYRICS_SLOT
+        name = track["name"]
+        if name not in self._slots:
+            if len(self._slots) >= SUBTITLE_SLOTS:
+                return None
+            self._slots[name] = len(self._slots) + 1
+        return self._slots[name]
+
+    def _of(self, prepared, slot):
+        key = (id(prepared), slot)
+        with self._lock:
+            if key not in self._cues:
+                self._cues[key] = []
+                for track, _ in self.tracks(prepared):
+                    if self.slot(track) == slot:
+                        try:
+                            resp = requests.get(track["trackContentId"], timeout=10)
+                            resp.raise_for_status()
+                            resp.encoding = "utf-8"
+                            self._cues[key] = parse_subtitles(resp.text)
+                        except requests.RequestException:
+                            pass
+            return self._cues[key]
+
+    def vtt(self, item, slot):
+        lines = [
+            "WEBVTT",
+            "X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:{}".format(
+                round(item.pts * 90000)
+            ),
+        ]
+        for prepared, position, since, until in item.shown:
+            for start, end, text in self._of(prepared, slot):
+                start = max(since, start - position - SUBTITLE_LEAD)
+                end = min(until, end - position - SUBTITLE_LEAD)
+                if end - start > 0.05:
+                    times = "00:00:{:06.3f} --> 00:00:{:06.3f}".format(start, end)
+                    lines += ["", times, text]
+        return "\n".join(lines) + "\n"
+
+
+class _Files(dict):
+    """Files that are made when the device asks for them (see _HLSFileHandler)."""
+
+    def __init__(self, make):
+        super().__init__()
+        self._make = make
+
+    def get(self, name, default=None):
+        return functools.partial(self._make, name) if name.endswith(".vtt") else default
+
+
+class _Part:
+    """A track in the stream."""
+
+    def __init__(self, track, start, origin, replaces=False):
         self.track = track
         self.prepared = track.prepared
         self.url = track.prepared.hq.url
@@ -327,6 +519,8 @@ class _Part:
         self.origin = origin
         # Until when it plays, once the next one is there.
         self.end = None
+        # It is the previous one, in another version.
+        self.replaces = replaces
 
 
 class _Listener:
@@ -353,19 +547,24 @@ class JoinedCast:
         self._base_url = None
         self._loads = 0
         self._mixes = 0
+        self._subtitles = _Subtitles()
         self._forget()
 
     def __getattr__(self, name):
         return getattr(self._cst, name)
 
     def _forget(self):
-        self._url = None
-        self._lines = []
+        self._url = self._name = None
         self._parts = []
         self._current = 0
+        # What the device has been told of, and what it will be told later.
+        self._items = []
+        self._plan = []
         self._published = 0.0
-        self._ended = False
+        # Nothing else will be added; and the device knows.
+        self._closing = self._ended = False
         self._joining = None
+        self._replacing = None
         # Where a seek should land, until it does.
         self._target = None
         self._load_options = {}
@@ -386,7 +585,11 @@ class JoinedCast:
             part = self._parts[self._current]
             state, reason = status.player_state, status.idle_reason
             now = self._time(status)
-            if state in BUSY and part.end is not None and now >= part.end:
+            ended = part.end is not None and now >= part.end
+            if ended and self._parts[self._current + 1].replaces:
+                # It goes on as before until the other one is loaded.
+                ended = False
+            if state in BUSY and ended:
                 state, reason = "IDLE", "FINISHED"
             return SimpleNamespace(
                 content_id=part.url,
@@ -406,20 +609,34 @@ class JoinedCast:
                 return target
         return now
 
-    def shows_tracks_of(self, prepared):
-        """Whether its subtitles can be chosen: only those of the video that was
-        loaded, the device doesn't take more later."""
+    def tracks_of(self, prepared):
+        """Its subtitles, with the ids the device knows them by, and the lyrics' id."""
         with self._lock:
-            return not self._url or self._parts[0].prepared is prepared
+            if not self._url:
+                return prepared.tracks, captions.LYRICS_TRACK
+            ids = {}
+            for track in self._cst.media_status.subtitle_tracks or []:
+                ids[track.get("name")] = track.get("trackId")
+            result, lyrics = [], None
+            for track, name in self._subtitles.tracks(prepared):
+                slot = self._subtitles.slot(track)
+                number = ids.get(SLOT_NAME.format(slot))
+                if number is None:
+                    continue
+                if slot == LYRICS_SLOT:
+                    lyrics = number
+                result.append({"trackId": number, "name": name})
+            return result, lyrics
 
     # --- playing ---
 
     def load(self, prepared, position, join=False, **options):
-        """Play a video: at once if it is already in the playlist."""
+        """Play a video: at once if it is already in the stream (returns False)."""
         with self._lock:
             if self._go_to(prepared):
-                return
+                return False
             self._load(prepared, position, join, options)
+            return True
 
     def _go_to(self, prepared):
         if not self._url:
@@ -434,22 +651,18 @@ class JoinedCast:
             if status.content_id != self._url or status.player_state not in BUSY:
                 return False
             now = self._time(status)
-            arrived = index > self._current and now >= part.start
-            self._current = index
-            if arrived:
-                if getattr(status, "current_subtitle_tracks", None):
-                    # They are the previous one's.
-                    threading.Thread(target=self._hide_subtitles, daemon=True).start()
+            if index > self._current and now >= part.start:
+                self._current = index
+            elif not self._reaches(part.start):
+                return False
             else:
+                self._current = index
                 self._seek(part.start)
             return True
         return False
 
-    def _hide_subtitles(self):
-        try:
-            self._cst.disable_subtitle()
-        except Exception:
-            pass
+    def _reaches(self, moment):
+        return self._ended or moment <= self._published - SEEK_EDGE
 
     def _load(self, prepared, position, join, options):
         self._forget()
@@ -466,20 +679,28 @@ class JoinedCast:
             self._cst.play_media_url(url, current_time=position, **options)
             return
         self._loads += 1
-        name = "joined{}.m3u8".format(self._loads)
-        self._path = os.path.join(self._folder, name)
-        self._url = self._base_url + name
+        self._name = "joined{}".format(self._loads)
+        self._url = "{}{}.m3u8".format(self._base_url, self._name)
         self._load_options = options
         self._parts = [_Part(track, 0.0, 0.0)]
         if position >= sum(track.segments[track.tail - 1][:2]) - 1:
             # It starts in the part that is held back.
             track.tail, track.mix = len(track.segments), 0
-        self._add(track, 0, track.tail)
-        self._write()
+        track.add_to(self._plan, 0, track.tail)
+        self._write_main()
+        self._publish(position + AHEAD)
         self._cst.play_media_url(
             self._url,
             current_time=position,
-            **{**options, "content_type": HLS_CONTENT_TYPE, "stream_type": "BUFFERED"},
+            **{
+                **options,
+                "content_type": HLS_CONTENT_TYPE,
+                "stream_type": "BUFFERED",
+                "media_info": {
+                    **HLS_MEDIA_INFO,
+                    "textTrackStyle": captions.TEXT_STYLE,
+                },
+            },
         )
 
     def seek(self, position):
@@ -488,8 +709,14 @@ class JoinedCast:
                 self._cst.seek(position)
                 return
             part = self._parts[self._current]
-            end = part.end if part.end is not None else self._published
-            self._seek(max(part.start, min(position + part.origin, end - 1)))
+            end = part.end if part.end is not None else self._planned
+            target = max(part.start, min(position + part.origin, end - 1))
+            if self._reaches(target):
+                self._seek(target)
+                return
+            self._load(
+                part.prepared, max(0, target - part.origin), True, self._load_options
+            )
 
     def _seek(self, target):
         since = time.monotonic()
@@ -540,61 +767,160 @@ class JoinedCast:
             (address, 0), functools.partial(_HLSFileHandler, directory=self._folder)
         )
         self._server.daemon_threads = True
-        self._server.on_request = {}
+        self._server.on_request = _Files(self._make_subtitles)
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
         self._base_url = "http://{}:{}/".format(address, self._server.server_address[1])
+        threading.Thread(target=self._pump, args=(self._server,), daemon=True).start()
 
-    def _add(self, track, first, last):
-        for _, duration, path in track.segments[first:last]:
-            url = track.prepared.hq.url.rpartition("/")[0]
-            self._add_segment(duration, "{}/{}".format(url, os.path.basename(path)))
+    def _write_file(self, name, text):
+        path = os.path.join(self._folder, name)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(path + ".tmp", path)
 
-    def _add_segment(self, duration, url):
-        self._lines += ["#EXTINF:{:.6f},".format(duration), url]
-        self._published += duration
+    def _write_main(self):
+        lines = ["#EXTM3U"]
+        for slot in range(SUBTITLE_SLOTS + 1):
+            lines.append(
+                '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="{}",LANGUAGE="und",'
+                'DEFAULT=NO,AUTOSELECT=NO,FORCED=NO,URI="{}-subs{}.m3u8"'.format(
+                    SLOT_NAME.format(slot), self._name, slot
+                )
+            )
+        lines += [
+            '#EXT-X-STREAM-INF:BANDWIDTH=6000000,CODECS="avc1.640029,mp4a.40.2",'
+            'SUBTITLES="subs"',
+            self._name + "-video.m3u8",
+        ]
+        self._write_file(self._name + ".m3u8", "\n".join(lines) + "\n")
 
     def _write(self):
-        # Segments start at keyframes, which may be far from each other.
-        longest = max(float(li[8:-1]) for li in self._lines if li.startswith("#EXTINF"))
-        text = "\n".join(
-            [
-                "#EXTM3U", "#EXT-X-VERSION:3",
-                "#EXT-X-TARGETDURATION:{}".format(max(10, math.ceil(longest))),
-                "#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-PLAYLIST-TYPE:EVENT",
-                *self._lines, *(["#EXT-X-ENDLIST"] if self._ended else []), "",
-            ]
-        )  # fmt: skip
-        with open(self._path + ".tmp", "w") as f:
-            f.write(text)
-        os.replace(self._path + ".tmp", self._path)
+        """The playlist of the video, and those of each track of subtitles."""
+        # Segments start at keyframes, which may be far from each other. It can't
+        # change later.
+        header = [
+            "#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:10",
+            "#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-PLAYLIST-TYPE:EVENT",
+        ]  # fmt: skip
+        for slot in (None, *range(SUBTITLE_SLOTS + 1)):
+            lines = list(header)
+            for number, item in enumerate(self._items):
+                if item.new:
+                    lines.append("#EXT-X-DISCONTINUITY")
+                lines.append("#EXTINF:{:.6f},".format(item.duration))
+                lines.append(
+                    item.url
+                    if slot is None
+                    else "{}-{}-{}.vtt".format(self._name, slot, number)
+                )
+            if self._ended:
+                lines.append("#EXT-X-ENDLIST")
+            kind = "video" if slot is None else "subs{}".format(slot)
+            self._write_file(
+                "{}-{}.m3u8".format(self._name, kind), "\n".join(lines) + "\n"
+            )
+
+    def _make_subtitles(self, name):
+        match = re.fullmatch(r"(joined\d+)-(\d+)-(\d+)\.vtt", name)
+        with self._lock:
+            if not match or match[1] != self._name or not self._folder:
+                return
+            number = int(match[3])
+            if number >= len(self._items):
+                return
+            item = self._items[number]
+        text = self._subtitles.vtt(item, int(match[2]))
+        try:
+            self._write_file(name, text)
+        except (OSError, TypeError):
+            # It is closing.
+            pass
+
+    @property
+    def _planned(self):
+        return self._published + sum(item.duration for item in self._plan)
+
+    def _publish(self, until):
+        """Tell the device of what is planned until some moment."""
+        news = False
+        while self._plan and self._published < until:
+            item = self._plan.pop(0)
+            self._items.append(item)
+            self._published += item.duration
+            news = True
+        if self._closing and not self._plan and not self._ended:
+            self._ended = news = True
+        if news:
+            self._write()
+
+    def _pump(self, server):
+        while True:
+            time.sleep(PUMP_INTERVAL)
+            with self._lock:
+                if self._server is not server:
+                    return
+                if not self._url or self._ended:
+                    continue
+                status = self._cst.media_status
+                if status.content_id == self._url and status.player_state in BUSY:
+                    self._publish(self._time(status) + AHEAD)
+
+    def _start(self, work, *args):
+        threading.Thread(target=work, args=(self._url, *args), daemon=True).start()
+
+    def _new_name(self, kind):
+        self._mixes += 1
+        return "{}{}".format(kind, self._mixes)
 
     @property
     def remaining(self):
-        """Seconds until the device runs out of what it has been given, or None if
+        """Seconds until the device runs out of what is planned, or None if
         there is nothing to add to it (any more, or yet)."""
         with self._lock:
-            if not self._url or self._ended or self._joining:
+            if not self._url or self._closing or self._joining or self._replacing:
                 return None
             if self._current != len(self._parts) - 1:
                 return None
             status = self._cst.media_status
             if status.content_id != self._url:
                 return None
-            return self._published - self._time(status)
+            return self._planned - self._time(status)
 
     def has(self, prepared):
         """Whether the device has been told to play it after the current one."""
         with self._lock:
             parts = [p.prepared for p in self._parts[self._current :]]
-            return prepared in parts or prepared is self._joining
+            return prepared in parts or prepared in (self._joining, self._replacing)
 
     def join(self, prepared):
         """Add the video that goes after the last one (in the background)."""
         with self._lock:
             self._joining = prepared
-            threading.Thread(
-                target=self._join, args=(self._url, prepared), daemon=True
-            ).start()
+            self._start(self._join, prepared)
+
+    def _add_clip(self, clip, before, after, switch):
+        """Add a clip: `before` and `after` are what it goes from and to, as
+        (prepared, its position when the clip begins)."""
+        moment = 0.0
+        for duration, name in clip.segments:
+            shown = []
+            for (prepared, position), since, until in (
+                (before, 0, switch - moment),
+                (after, switch - moment, duration),
+            ):
+                since, until = max(0, since), min(duration, until)
+                if since < until:
+                    shown.append((prepared, position + moment, since, until))
+            self._plan.append(
+                _Item(
+                    duration,
+                    self._base_url + name,
+                    not moment,
+                    clip.pts + moment,
+                    shown,
+                )
+            )
+            moment += duration
 
     def _join(self, url, prepared):
         old = self._parts[-1].track
@@ -602,10 +928,8 @@ class JoinedCast:
         try:
             track = Track(prepared, self._mix if prepared.is_song else 0)
             if old.mix and track.mix:
-                self._mixes += 1
-                name = "mix{}".format(self._mixes)
-                transition = Transition(old, track, self._folder, name)
-        except (FormatError, OSError):
+                transition = Transition(old, track, self._folder, self._new_name("mix"))
+        except (FormatError, OSError, TypeError):
             pass
         with self._lock:
             if self._url != url:
@@ -616,35 +940,99 @@ class JoinedCast:
                 return
             last = self._parts[-1]
             if transition:
-                begins = self._published
-                self._lines.append("#EXT-X-DISCONTINUITY")
-                for duration, name in transition.segments:
-                    self._add_segment(duration, self._base_url + name)
-                part = _Part(
-                    track, begins + transition.switch, begins - transition.origin
+                begins = self._planned
+                self._add_clip(
+                    transition,
+                    (old.prepared, old.segments[old.tail][0]),
+                    (prepared, transition.origin),
+                    transition.switch,
                 )
+                start, origin = begins + transition.switch, begins - transition.origin
                 first = transition.resume
             else:
-                self._add(old, old.tail, _at(old.segments, old.end - 0.05) + 1)
+                old.add_to(self._plan, old.tail, _at(old.segments, old.end - 0.05) + 1)
                 first = _at(track.segments, track.start)
-                part = _Part(
-                    track, self._published, self._published - track.segments[first][0]
-                )
-            last.end = part.start
-            self._lines.append("#EXT-X-DISCONTINUITY")
-            self._add(track, first, track.tail)
-            self._parts.append(part)
-            self._write()
+                start = self._planned
+                origin = start - track.segments[first][0]
+            last.end = start
+            self._parts.append(_Part(track, start, origin))
+            track.add_to(self._plan, first, track.tail, new=True)
+
+    def replace(self, prepared, other):
+        """Go on with another version of the video that is playing (in the
+        background). Returns False if it can't be done without loading it."""
+        with self._lock:
+            if not self._url or self._joining or self._replacing:
+                return False
+            part = self._parts[-1]
+            if part.prepared is not prepared or self._current != len(self._parts) - 1:
+                return False
+            self._replacing = other
+            self._start(self._replace, part, other)
+            return True
+
+    @property
+    def replacing(self):
+        return self._replacing is not None
+
+    def _replace(self, url, part, other):
+        # Meanwhile, nothing after the point where it changes is given to the device.
+        old, rest, bridge = part.track, [], None
+        track = cut = None
+        with self._lock:
+            if self._url != url:
+                return
+            base = part.prepared.hq.url.rpartition("/")[0] + "/"
+            urls = {
+                base + os.path.basename(path): i
+                for i, (_, _, path) in enumerate(old.segments)
+            }
+            for index, item in enumerate(self._plan):
+                if item.url in urls:
+                    cut = urls[item.url]
+                    self._plan, rest = self._plan[:index], self._plan[index:]
+                    break
+        if cut is not None:
+            try:
+                track = Track(other, self._mix if other.is_song else 0)
+                bridge = Bridge(old, cut, track, self._folder, self._new_name("bridge"))
+            except (FormatError, OSError, TypeError):
+                pass
+        with self._lock:
+            if self._url != url:
+                return
+            self._replacing = None
+            if not bridge or other.stopped:
+                self._plan += rest
+                return
+            begins = self._planned
+            position = old.segments[cut][0]
+            self._add_clip(bridge, (part.prepared, position), (other, position), 0)
+            last = len(track.segments) if self._closing else track.tail
+            track.add_to(self._plan, bridge.resume, max(last, bridge.resume), new=True)
+            track.tail = max(track.tail, bridge.resume)
+            part.end = begins
+            self._parts.append(_Part(track, begins, begins - position, replaces=True))
+
+    def reached(self, prepared):
+        """Whether the device is already playing what replaces the current video."""
+        with self._lock:
+            if not self._url or self._current + 1 >= len(self._parts):
+                return False
+            part = self._parts[self._current + 1]
+            if part.prepared is not prepared or not part.replaces:
+                return False
+            status = self._cst.media_status
+            return status.content_id == self._url and self._time(status) >= part.start
 
     def finish(self):
         """Nothing goes after the last video: let it end."""
         with self._lock:
-            if not self._url or self._ended:
+            if not self._url or self._closing:
                 return
             track = self._parts[-1].track
-            self._add(track, track.tail, len(track.segments))
-            self._ended = True
-            self._write()
+            track.add_to(self._plan, track.tail, len(track.segments))
+            self._closing = True
 
     def close(self):
         with self._lock:

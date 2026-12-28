@@ -11,6 +11,9 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import requests
+
+from catt import captions
 from catt import joined
 from catt import queue_player
 from catt.joined import JoinedCast
@@ -44,6 +47,9 @@ class Device:
             adjusted_current_time=self.now,
             duration=-1,
             current_subtitle_tracks=[],
+            subtitle_tracks=[
+                {"trackId": i + 1, "name": "catt{}".format(i)} for i in range(9)
+            ],
         )
 
     def add_media_listener(self, listener):
@@ -73,6 +79,7 @@ def stream(folder, name, lengths, segments=(), is_song=False):
         hq=SimpleNamespace(folder=path, url="http://tv/{}/index.m3u8".format(name)),
         stream=SimpleNamespace(duration=sum(lengths), local_ip="127.0.0.1"),
         segments=[Segment(*s) for s in segments],
+        tracks=[],
         is_song=is_song,
         stopped=False,
     )
@@ -84,6 +91,10 @@ class Base(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = folder.name
         self.device = Device()
+        # The segments of `stream` are not there.
+        patch = mock.patch("catt.joined._first_pts", return_value=(1.5, 1.5, 44100))
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def wait(self, condition):
         deadline = time.monotonic() + 10
@@ -95,6 +106,9 @@ class Base(unittest.TestCase):
 class TestJoined(Base):
     def setUp(self):
         super().setUp()
+        patch = mock.patch("catt.joined.PUMP_INTERVAL", 0.01)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.cast = JoinedCast(self.device)
         self.addCleanup(self.cast.close)
         self.a = stream(self.folder, "a", [6] * 10)
@@ -103,61 +117,74 @@ class TestJoined(Base):
             [(0, 13, "music_offtopic", "auto"), (47, 60, "music_offtopic", "auto")],
         )  # fmt: skip
 
-    def playlist(self):
-        name = self.device.url.rpartition("/")[2]
-        with open(os.path.join(self.cast._folder, name)) as f:
-            return f.read()
+    def read(self, kind="video"):
+        """What the device gets when it asks for a playlist."""
+        url = "{}-{}.m3u8".format(self.device.url.rpartition(".")[0], kind)
+        return requests.get(url, timeout=5).text
+
+    def at(self, moment):
+        """Moves the clock, and gives time to publish what goes next."""
+        self.device.now = moment
+        time.sleep(0.1)
 
     def join(self, prepared):
         self.cast.join(prepared)
         self.wait(lambda: not self.cast._joining)
 
     def test_one_after_the_other(self):
-        self.cast.load(self.a, 5, join=True, title="A")
+        self.assertTrue(self.cast.load(self.a, 5, join=True, title="A"))
         self.assertEqual(self.device.loaded, [(self.device.url, 5)])
-        self.assertNotIn("ENDLIST", self.playlist())
+        # Little by little.
+        self.assertEqual(self.read().count("EXTINF"), 5)
         self.assertEqual(self.cast.remaining, 55)
         self.assertFalse(self.cast.has(self.b))
         self.join(self.b)
         self.assertTrue(self.cast.has(self.b))
         self.assertIsNone(self.cast.remaining)
-        # Only the part with music, as far as segments allow.
-        self.assertEqual(
-            re.findall(r"tv/(b/s\d+)", self.playlist()),
-            ["b/s0000{}".format(i) for i in range(2, 8)],
-        )
         status = self.cast.media_status
         self.assertEqual((status.content_id, status.duration), (self.a.hq.url, 60))
+        self.at(45)
 
-        self.device.now = 61
+        self.at(61)
         status = self.cast.media_status
         self.assertEqual(
             (status.player_state, status.idle_reason), ("IDLE", "FINISHED")
         )
-        self.cast.load(self.b, 13, join=True, title="B")
+        self.assertFalse(self.cast.load(self.b, 13, join=True, title="B"))
         status = self.cast.media_status
         self.assertEqual(
             (status.content_id, status.player_state, status.adjusted_current_time),
             (self.b.hq.url, "PLAYING", 13),
         )
         self.assertEqual((len(self.device.loaded), self.device.seeks), (1, []))
-        self.assertFalse(self.cast.shows_tracks_of(self.b))
 
-        self.cast.seek(30)
-        self.assertEqual(self.device.seeks, [78])
-        self.assertEqual(self.cast.media_status.adjusted_current_time, 30)
+        self.cast.seek(20)
+        self.assertEqual(self.device.seeks, [68])
+        self.assertEqual(self.cast.media_status.adjusted_current_time, 20)
         # What was left out can't be reached.
         self.cast.seek(2)
         self.assertEqual(self.device.seeks[-1], 60)
-        self.assertEqual(self.playlist().count("DISCONTINUITY"), 1)
+        # Once the seek is over.
+        self.wait(lambda: not self.cast._target)
+        self.at(80)
+        # Only the part with music, as far as segments allow.
+        self.assertEqual(
+            re.findall(r"tv/(b/s\d+)", self.read()),
+            ["b/s0000{}".format(i) for i in range(2, 8)],
+        )
+        self.assertEqual(self.read().count("DISCONTINUITY"), 1)
+        self.assertNotIn("ENDLIST", self.read())
         self.cast.finish()
-        self.assertIn("ENDLIST", self.playlist())
+        self.at(100)
+        self.assertIn("ENDLIST", self.read())
+        self.assertIn("ENDLIST", self.read("subs0"))
         self.device.state, self.device.reason, self.device.now = "IDLE", "FINISHED", 0
         self.assertEqual(self.cast.media_status.idle_reason, "FINISHED")
 
     def test_next_and_previous_do_not_load(self):
-        self.cast.load(self.a, 0, join=True)
+        self.cast.load(self.a, 40, join=True)
         self.join(self.b)
+        self.at(48)
         self.cast.load(self.b, 0, join=True)
         self.assertEqual(self.device.seeks, [60])
         self.cast.load(self.a, 0, join=True)
@@ -167,16 +194,104 @@ class TestJoined(Base):
         # Another one does.
         self.cast.load(stream(self.folder, "c", [6] * 9), 0, join=True)
         self.assertEqual(len(self.device.loaded), 2)
+        # And one that the device doesn't know of yet.
+        self.join(self.b)
+        self.cast.load(self.b, 0, join=True)
+        self.assertEqual(len(self.device.loaded), 3)
 
-    def test_a_seek_that_does_not_work(self):
+    def test_seeks_that_need_to_load(self):
         self.cast.load(self.a, 0, join=True)
+        self.cast.seek(40)
+        self.assertEqual(self.device.loaded[-1][1], 40)
+        self.assertEqual(self.device.seeks, [])
         self.device.stuck = True
         with mock.patch("catt.joined.SEEK_TIMEOUT", 1.2):
-            self.cast.seek(40)
+            self.cast.seek(20)
             # Meanwhile, it is where it is going to be.
-            self.assertEqual(self.cast.media_status.adjusted_current_time, 40)
-            self.wait(lambda: len(self.device.loaded) == 2)
-        self.assertEqual(self.device.loaded[1][1], 40)
+            self.assertEqual(self.cast.media_status.adjusted_current_time, 20)
+            self.wait(lambda: len(self.device.loaded) == 3)
+        self.assertEqual(self.device.loaded[2][1], 20)
+
+    def test_another_version_of_the_video(self):
+        other = stream(self.folder, "a2", [6] * 10)
+        bridge = SimpleNamespace(
+            segments=[(6, "bridge-00.ts")], pts=1.4, resume=5, origin=24
+        )
+        self.cast.load(self.a, 0, join=True)
+        with mock.patch("catt.joined.Bridge", return_value=bridge) as made:
+            self.assertTrue(self.cast.replace(self.a, other))
+            self.wait(lambda: not self.cast.replacing)
+        # Where the device didn't know what was next.
+        self.assertEqual(made.call_args.args[1], 4)
+        self.assertTrue(self.cast.has(other))
+        self.at(23)
+        self.assertFalse(self.cast.reached(other))
+        self.at(25)
+        # It is still the same one until the player notices.
+        self.assertTrue(self.cast.reached(other))
+        self.assertEqual(self.cast.media_status.player_state, "PLAYING")
+        self.assertFalse(self.cast.load(other, 25, join=True))
+        status = self.cast.media_status
+        self.assertEqual(
+            (status.content_id, status.adjusted_current_time), (other.hq.url, 25)
+        )
+        self.assertEqual(len(self.device.loaded), 1)
+        self.assertEqual(
+            re.findall(r"([\w-]+)\.ts", self.read()),
+            ["s00000", "s00001", "s00002", "s00003", "bridge-00"]
+            + ["s0000{}".format(i) for i in range(5, 9)],
+        )
+        self.assertEqual(self.read().count("DISCONTINUITY"), 2)
+        self.assertEqual(self.cast.remaining, 35)
+
+    def test_another_version_that_fails(self):
+        self.cast.load(self.a, 0, join=True)
+        # There is no video to make the clip with.
+        self.cast.replace(self.a, stream(self.folder, "a2", [6] * 10))
+        self.wait(lambda: not self.cast.replacing)
+        self.assertEqual(self.cast.remaining, 60)
+        self.at(50)
+        self.assertEqual(self.read().count("EXTINF"), 10)
+
+    def test_subtitles(self):
+        text = "WEBVTT\n\n00:01.000 --> 00:02.000 align:start\n{}\n\n"
+        text += "00:00:07.000 --> 00:00:13.000\nlong\n"
+        for number, prepared in enumerate((self.a, self.b)):
+            path = os.path.join(prepared.hq.folder, "lyrics.vtt")
+            with open(path, "w") as f:
+                f.write(text.format("hello"))
+        served = {}
+
+        def get(url, **kwargs):
+            served[url] = served.get(url, 0) + 1
+            return mock.Mock(text=text.format("hello"))
+
+        self.a.tracks = [
+            captions.text_track(1, "http://a/ja", "Japanese"),
+            captions.text_track(captions.LYRICS_TRACK, "http://a/lyrics", "Lyrics"),
+        ]
+        self.b.tracks = [captions.text_track(1, "http://b/en", "English")]
+        self.cast.load(self.a, 0, join=True)
+        tracks, lyrics = self.cast.tracks_of(self.a)
+        self.assertEqual([t["name"] for t in tracks], ["Japanese", "Lyrics"])
+        self.assertEqual((tracks[1]["trackId"], lyrics), (1, 1))
+        japanese = tracks[0]["trackId"]
+        # Each language has its own track in the whole stream.
+        (english,), none = self.cast.tracks_of(self.b)
+        self.assertNotIn(english["trackId"], (1, japanese))
+        self.assertIsNone(none)
+        main = requests.get(self.device.url, timeout=5).text
+        self.assertIn('NAME="catt0"', main)
+        base = self.device.url.rpartition("/")[0] + "/"
+        name = re.findall(r"\S+\.vtt", self.read("subs0"))[1]
+        real = requests.get
+        with mock.patch("catt.joined.requests.get", get):
+            second = real(base + name, timeout=5).text
+        # From 6 to 12 seconds, a bit earlier, for a segment that starts at 7.5.
+        self.assertIn("MPEGTS:675000", second)
+        self.assertIn("00:00:00.800 --> 00:00:06.000\nlong", second)
+        self.assertNotIn("hello", second)
+        self.assertEqual(served, {"http://a/lyrics": 1})
 
     def test_on_its_own(self):
         self.cast.load(self.a, 3)
@@ -190,8 +305,9 @@ class TestJoined(Base):
         self.cast.load(self.a, 0, join=True)
         self.b.stopped = True
         self.join(self.b)
-        self.assertIn("ENDLIST", self.playlist())
-        self.assertNotIn("/b/", self.playlist())
+        self.at(50)
+        self.assertIn("ENDLIST", self.read())
+        self.assertNotIn("/b/", self.read())
 
 
 class TestQueue(Base):
@@ -227,7 +343,7 @@ class TestQueue(Base):
         thread.start()
         for count, moment in ((1, 11), (2, 21), (3, 29)):
             self.wait(lambda: len(titles) == count)
-            self.wait(lambda: player.cst._ended or len(player.cst._parts) > count)
+            self.wait(lambda: player.cst._closing or len(player.cst._parts) > count)
             self.device.now = moment
         self.assertEqual((titles, len(self.device.loaded)), ([A, B, C], 1))
         self.device.state, self.device.reason = "IDLE", "FINISHED"
@@ -238,6 +354,10 @@ class TestQueue(Base):
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is needed")
 class TestMix(Base):
+    def setUp(self):
+        super().setUp()
+        mock.patch.stopall()
+
     def song(self, name, tone, size, rate, silence):
         """60 seconds of a tone, part of them silent."""
         path = os.path.join(self.folder, name)
@@ -266,6 +386,7 @@ class TestMix(Base):
         return SimpleNamespace(
             hq=SimpleNamespace(folder=path, url="http://tv/{}/i".format(name)),
             segments=[],
+            tracks=[],
         )
 
     def test_the_sound_goes_on(self):
@@ -280,9 +401,23 @@ class TestMix(Base):
         self.assertAlmostEqual(
             total + mix.origin, new.segments[mix.resume][0], delta=0.05
         )
+        self.assert_continuous(old, old.tail, mix, new)
+
+    def test_a_bridge(self):
+        song = self.song("a", 440, "640x360", 24, "0")
+        other = self.song("b", 440, "1280x720", 30, "0")
+        old, new = Track(song), Track(other)
+        bridge = joined.Bridge(old, 3, new, self.folder, "bridge")
+        total = sum(duration for duration, _ in bridge.segments)
+        self.assertAlmostEqual(
+            old.segments[3][0] + total, new.segments[bridge.resume][0], delta=0.05
+        )
+        self.assert_continuous(old, 3, bridge, new)
+
+    def assert_continuous(self, old, cut, clip, new):
         # As a player hears it: one stream of AAC frames, from the three of them.
-        files = [os.path.join(self.folder, name) for _, name in mix.segments]
-        files = [old.segments[old.tail - 1][2], *files, new.segments[mix.resume][2]]
+        files = [os.path.join(self.folder, name) for _, name in clip.segments]
+        files = [old.segments[cut - 1][2], *files, new.segments[clip.resume][2]]
         sound, joins = b"", []
         for path in files:
             args = ["ffmpeg", "-v", "error", "-i", path, "-map", "0:a", "-c", "copy"]
