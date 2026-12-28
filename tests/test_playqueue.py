@@ -405,6 +405,35 @@ class TestPlayer(unittest.TestCase):
             self.wait_end()
         self.assertIsNone(self.error)
 
+    def test_lyrics_found_later_are_added(self):
+        slow, adopted = [], []
+
+        class Looking(FakePrepared):
+            is_song = True
+
+            def start(self):
+                super().start()
+                if not self.quick:
+                    self.drawing = True
+                    self.ready.clear()
+                    slow.append(self)
+
+            def adopt_lyrics(self, other):
+                adopted.append((self.quick, other))
+
+        with mock.patch.object(queue_player, "Prepared", Looking):
+            self.play(PlayQueue(entries(A)), show_lyrics=True)
+            self.wait_loaded(A)
+            shown = self.captions.show.call_count
+            slow[0].ready.set()
+            self.wait(lambda: adopted)
+            self.assertEqual(adopted, [(True, slow[0])])
+            self.wait(lambda: self.captions.show.call_count > shown)
+            self.assertEqual(len(self.cast.loaded), 1)
+            self.cast.finish()
+            self.wait_end()
+        self.assertIsNone(self.error)
+
     def test_going_back_reuses_the_streams(self):
         class WithStream(FakePrepared):
             def start(self):

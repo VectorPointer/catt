@@ -877,7 +877,7 @@ class QueuePlayer:
             self._swap = None
             return False
         if swap.full_screen == prepared.full_screen:
-            if prepared.lyrics_kind == "searching" and not prepared.full_screen:
+            if prepared.quick and swap.is_song and not prepared.has_lyrics_track:
                 prepared.adopt_lyrics(swap)
                 self.cst.forget_lyrics(prepared)
                 self._show_captions(prepared, self._url(prepared))
