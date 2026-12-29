@@ -95,6 +95,7 @@ input[type=search], textarea { width: 100%; border: 1px solid var(--line); backg
 input[type=search] { -webkit-appearance: none; appearance: none; }
 textarea { resize: vertical; min-height: 110px; display: block; }
 form .icon { background: var(--accent); color: var(--on-accent); border-radius: 14px; width: 48px; height: 48px; }
+form .icon.plain { background: var(--raised); color: var(--text); }
 #results { margin: 10px -16px 0; }
 .card { background: var(--card); border-radius: 16px; padding: 14px; margin-top: 14px; }
 details.card summary { font-weight: 600; cursor: pointer; }
@@ -104,7 +105,7 @@ details.card .chips { margin-top: 10px; }
 #progress .head { display: flex; align-items: center; gap: 8px; }
 #progress .head div { flex: 1; }
 #progress progress { width: 100%; height: 5px; accent-color: var(--accent); }
-#progress .missing { font-size: 13px; max-height: 130px; overflow: auto; }
+#progress .missing { white-space: pre-line; font-size: 13px; max-height: 130px; overflow: auto; }
 .empty { text-align: center; padding: 28px 32px; }
 #off { min-height: 100dvh; display: grid; place-content: center; text-align: center; padding: 32px; gap: 8px; }
 #off h1 { font-size: 20px; margin: 0; }
@@ -131,6 +132,7 @@ details.card .chips { margin-top: 10px; }
   <symbol id="i-add" viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6z"/></symbol>
   <symbol id="i-done" viewBox="0 0 24 24"><path d="M9 16.2L4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></symbol>
   <symbol id="i-search" viewBox="0 0 24 24"><path d="M15.5 14h-.8l-.3-.3a6.5 6.5 0 1 0-.7.7l.3.3v.8l5 5 1.5-1.5zm-6 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></symbol>
+  <symbol id="i-paste" viewBox="0 0 24 24"><path d="M19 3h-4.2a3 3 0 0 0-5.6 0H5a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zm-7 0a1 1 0 1 1 0 2 1 1 0 0 1 0-2zm7 16H5V5h2v3h10V5h2z"/></symbol>
 </svg>
 
 <div id="off"><h1 id="off-title"></h1><p id="off-text" class="dim"></p></div>
@@ -187,10 +189,11 @@ details.card .chips { margin-top: 10px; }
   <section id="add" class="add" hidden>
     <form id="search">
       <input type="search" id="text" enterkeyhint="search" autocomplete="off" data-hint="search_hint">
+      <button class="icon plain" type="button" id="paste" data-label="paste" hidden><svg><use href="#i-paste"/></svg></button>
       <button class="icon" data-label="search"><svg><use href="#i-search"/></svg></button>
     </form>
     <div class="card" id="link" hidden>
-      <div data-text="link_found"></div>
+      <div id="link-found"></div>
       <div class="chips" id="link-choices" style="margin-top:10px"></div>
     </div>
     <ul id="results"></ul>
@@ -225,13 +228,13 @@ const TEXTS = {
     sure: "Clear?", nothing_next: "Nothing else in the queue. Add something from the other tab.",
     count: n => n === 1 ? "1 video" : n + " videos", earlier: n => "Played (" + n + ")",
     settled: "Already on the TV", remove: "Remove", drag: "Move", play_now: "Play now", play_next: "Next",
-    play_end: "At the end", replace: "Replace the queue", search_hint: "Search, or paste a YouTube link",
-    link_found: "YouTube link", searching: "Searching…", no_results: "No results.",
+    play_end: "At the end", replace: "Replace the queue", search_hint: "Search, or paste a link", paste: "Paste",
+    link_found: k => k === "spotify" ? "Spotify link (it is looked for on YouTube)" : "YouTube link", searching: "Searching…", no_results: "No results.",
     import_title: "Add a whole list",
     import_help: "One song per line, or a CSV exported from Spotify (Exportify, TuneMyMusic…). Each one is looked for on YouTube.",
     import_hint: "Artist - Song\nArtist - Song", choose_file: "Choose a file", add_all: "Add",
     importing: (d, t) => "Adding songs: " + d + " of " + t, imported: n => n === 1 ? "1 song added" : n + " songs added",
-    missing: "Not found:", limited: n => "Only the first " + n + " will be added",
+    missing: "Not found:", beyond: n => "Spotify doesn't show the last " + n + " songs of this list. To add them, export it as a CSV.", paste_failed: "The browser doesn't let the page paste. Hold the box down and choose Paste.", paste_empty: "Nothing has been copied", limited: n => "Only the first " + n + " will be added",
     added: n => n === 1 ? "Added" : n + " videos added", loading: "Loading…",
     adding: "Adding…", read: n => n === 1 ? "1 song read" : n + " songs read",
     trust_title: "Remove the security warning", trust_get: "Download the certificate",
@@ -242,7 +245,8 @@ const TEXTS = {
     lyrics_plain: "Nobody has timed the lyrics of this song: no karaoke or subtitles.",
     off_title: "Nothing is being cast", off_text: "Cast something from the computer, on the same Wi-Fi. This page connects by itself.",
     key_title: "This link is not valid", key_text: "Scan the code that the computer shows again.", connecting: "Connecting…",
-    e_unavailable: "Not available on YouTube", e_not_youtube: "Only YouTube links can be added",
+    e_unavailable: "Not available on YouTube", e_not_youtube: "Only links of YouTube and Spotify can be added",
+    e_not_found: "Not found on YouTube", e_spotify_private: "That Spotify list is private, or doesn't exist", e_spotify_offline: "Spotify hasn't answered",
     e_offline: "The computer can't reach YouTube", e_changed: "The queue had already changed", e_full: "The queue is full",
     e_empty: "There are no songs in the list", e_device: "The TV doesn't answer", e_network: "The computer doesn't answer",
     e_unknown: "That could not be done",
@@ -254,13 +258,13 @@ const TEXTS = {
     sure: "¿Vaciar?", nothing_next: "No hay nada más en la cola. Añade algo desde la otra pestaña.",
     count: n => n === 1 ? "1 vídeo" : n + " vídeos", earlier: n => "Anteriores (" + n + ")",
     settled: "Ya está en la tele", remove: "Quitar", drag: "Mover", play_now: "Ahora", play_next: "Siguiente",
-    play_end: "Al final", replace: "Sustituir la cola", search_hint: "Busca o pega un enlace de YouTube",
-    link_found: "Enlace de YouTube", searching: "Buscando…", no_results: "Sin resultados.",
+    play_end: "Al final", replace: "Sustituir la cola", search_hint: "Busca o pega un enlace", paste: "Pegar",
+    link_found: k => k === "spotify" ? "Enlace de Spotify (se busca en YouTube)" : "Enlace de YouTube", searching: "Buscando…", no_results: "Sin resultados.",
     import_title: "Añadir una lista entera",
     import_help: "Una canción por línea, o un CSV exportado de Spotify (Exportify, TuneMyMusic…). Cada una se busca en YouTube.",
     import_hint: "Artista - Canción\nArtista - Canción", choose_file: "Elegir archivo", add_all: "Añadir",
     importing: (d, t) => "Añadiendo canciones: " + d + " de " + t, imported: n => n === 1 ? "1 canción añadida" : n + " canciones añadidas",
-    missing: "No encontradas:", limited: n => "Solo se añadirán las primeras " + n,
+    missing: "No encontradas:", beyond: n => "Spotify no enseña las últimas " + n + " canciones de la lista. Para añadirlas, expórtala como CSV.", paste_failed: "El navegador no deja pegar. Mantén pulsado el cuadro y elige Pegar.", paste_empty: "No hay nada copiado", limited: n => "Solo se añadirán las primeras " + n,
     added: n => n === 1 ? "Añadido" : n + " vídeos añadidos", loading: "Cargando…",
     adding: "Añadiendo…", read: n => n === 1 ? "1 canción leída" : n + " canciones leídas",
     trust_title: "Quitar el aviso de seguridad", trust_get: "Descargar el certificado",
@@ -271,7 +275,8 @@ const TEXTS = {
     lyrics_plain: "Nadie ha puesto tiempos a la letra de esta canción: sin karaoke ni subtítulos.",
     off_title: "No se está emitiendo nada", off_text: "Emite algo desde el PC, en el mismo wifi. Esta página se conecta sola.",
     key_title: "Este enlace no vale", key_text: "Vuelve a escanear el código que muestra el PC.", connecting: "Conectando…",
-    e_unavailable: "No está disponible en YouTube", e_not_youtube: "Solo se pueden añadir enlaces de YouTube",
+    e_unavailable: "No está disponible en YouTube", e_not_youtube: "Solo se pueden añadir enlaces de YouTube y Spotify",
+    e_not_found: "No se ha encontrado en YouTube", e_spotify_private: "Esa lista de Spotify es privada o no existe", e_spotify_offline: "Spotify no ha respondido",
     e_offline: "El PC no llega a YouTube", e_changed: "La cola ya había cambiado", e_full: "La cola está llena",
     e_empty: "No hay canciones en la lista", e_device: "La tele no responde", e_network: "El PC no responde",
     e_unknown: "No se ha podido hacer",
@@ -467,7 +472,9 @@ function draw() {
     $("progress-text").textContent = done ? T.imported(list.total - list.missing.length) : T.importing(list.done, list.total);
     $("progress-bar").max = list.total;
     $("progress-bar").value = list.done;
-    $("missing").textContent = list.missing.length ? T.missing + " " + list.missing.join(" · ") : "";
+    $("missing").textContent = [
+      list.beyond ? T.beyond(list.beyond) : "", list.missing.length ? T.missing + " " + list.missing.join(" · ") : "",
+    ].filter(Boolean).join("\n");
   }
   drawPosition();
 }
@@ -687,7 +694,7 @@ async function add(what, where, buttons) {
   if (what.link) toast(T.adding);
   const answer = await act("add", {...what, where});
   buttons.forEach(b => b.disabled = false);
-  if (answer) toast(T.added(answer.added));
+  if (answer) toast(answer.importing ? T.importing(0, answer.importing) : T.added(answer.added));
   return !!answer;
 }
 const isLink = text => /^(https?:\/\/|(www\.|m\.|music\.)?youtube\.com\/|youtu\.be\/)\S+$/i.test(text);
@@ -697,7 +704,25 @@ function linkIn(text) {
   text = found ? found[0] : text.trim();
   return isLink(text) ? (/^https?:/i.test(text) ? text : "https://" + text) : null;
 }
-$("text").oninput = () => { $("link").hidden = !linkIn($("text").value); };
+$("text").oninput = () => {
+  const link = linkIn($("text").value);
+  $("link").hidden = !link;
+  if (link) $("link-found").textContent = T.link_found(/^https?:\/\/[^/]*spotify\./i.test(link) ? "spotify" : "youtube");
+};
+$("paste").hidden = !(navigator.clipboard && navigator.clipboard.readText);
+$("paste").onclick = async () => {
+  let text;
+  try {
+    text = (await navigator.clipboard.readText()).trim();
+  } catch (e) {
+    toast(T.paste_failed, true);
+    return;
+  }
+  if (!text) { toast(T.paste_empty, true); return; }
+  $("text").value = text.slice(0, 500);
+  $("text").oninput();
+  if ($("link").hidden) $("search").requestSubmit();
+};
 $("link-choices").append(...choices(
   [["now", "play_now"], ["next", "play_next"], ["end", "play_end"], ["replace", "replace"]],
   async where => {

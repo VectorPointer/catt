@@ -117,6 +117,8 @@ the same network to:
 - reorder, remove, shuffle and jump to what is next in the queue;
 - search YouTube, or paste the link of a video or playlist, and add it now, next or at
   the end;
+- paste a Spotify link of a song, album or public playlist: its songs are looked for on
+  YouTube. Spotify only shows the first 100 of a playlist;
 - add a list of songs, as text or as a CSV exported from Spotify. Each one is looked
   for on YouTube.
 

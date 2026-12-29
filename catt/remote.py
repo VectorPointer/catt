@@ -26,6 +26,7 @@ import yt_dlp
 
 from . import captions
 from . import resume
+from . import spotify
 from . import tls
 from . import tunnel
 from .error import CattUserError
@@ -46,6 +47,9 @@ REQUEST_TIMEOUT = 20
 # First byte of a TLS connection.
 TLS_HANDSHAKE = b"\x16"
 SEARCH_RESULTS = 12
+# Among which a song is chosen.
+SONG_RESULTS = 5
+PLACES = ("now", "next", "end", "replace")
 MAX_IMPORT = 300
 MAX_QUERY = 200
 HEADERS = {
@@ -192,6 +196,18 @@ def from_link(url, browser=None):
     return [Entry(parsed.video_id, info.get("title"), channel=info.get("author_name"))]
 
 
+def find_song(song):
+    """The first result for a spotify.Song that lasts about the same (others are
+    loops, whole albums…), or else the first one. Or None."""
+    found = search(song.query, SONG_RESULTS)
+    if song.duration:
+        for entry in found:
+            # Music videos may have an introduction.
+            if entry.duration and -30 <= entry.duration - song.duration <= 120:
+                return entry
+    return found[0] if found else None
+
+
 def _describe(entry):
     return {
         "key": entry.key,
@@ -215,12 +231,27 @@ class Remote:
         self._cst = player.cst
         # Whose private playlists can be added.
         self._browser = browser
-        # The progress of a list being added: (done, total, missing).
-        self._import = None
+        # The progress of each list being added, by number.
+        self._imports = {}
         self._import_id = 0
         self._lock = threading.Lock()
         # Those of another catt's queue aren't the same.
         self._versions = secrets.token_hex(4) + "-{}"
+
+    @property
+    def _import(self):
+        """The progress of all the lists that are being added, or None."""
+        with self._lock:
+            lists = list(self._imports.values())
+        if not lists:
+            return None
+        return {
+            "done": sum(i["done"] for i in lists),
+            "total": sum(i["total"] for i in lists),
+            "missing": [line for i in lists for line in i["missing"]],
+            # Songs that Spotify doesn't tell without an account.
+            "beyond": sum(i["beyond"] for i in lists),
+        }
 
     def state(self, known=None):
         """`known`: the version of the queue that the page already has."""
@@ -329,8 +360,24 @@ class Remote:
     def do_add(self, data):
         """`id` (with what the search said of it) or `link`; `where`: "now",
         "next", "end" or "replace" (everything after the current one)."""
-        if data.get("link"):
-            entries = from_link(str(data["link"]), self._browser)
+        where = self._where(data)
+        link = str(data.get("link") or "")
+        if spotify.is_link(link):
+            try:
+                songs, total = spotify.fetch_songs(link)
+            except spotify.SpotifyError as e:
+                raise RemoteError("spotify_" + e.reason)
+            if not songs:
+                raise RemoteError("empty")
+            if len(songs) > 1:
+                count = self._start_import(songs, where, data["guest"], total)
+                return {"importing": count}
+            entry = find_song(songs[0])
+            if not entry:
+                raise RemoteError("not_found")
+            entries = [entry]
+        elif link:
+            entries = from_link(link, self._browser)
         else:
             video_id = str(data["id"])
             if not re.fullmatch(r"[\w-]{11}", video_id):
@@ -344,11 +391,19 @@ class Remote:
             ]  # fmt: skip
         for entry in entries:
             entry.guest = data["guest"]
-        return {"added": self._add(entries, data.get("where"))}
+        if where == "replace":
+            self._stop_import()
+        return {"added": self._add(entries, where)}
+
+    @staticmethod
+    def _where(data):
+        where = data.get("where") or "end"
+        if where not in PLACES:
+            raise ValueError("where")
+        return where
 
     def _add(self, entries, where):
         if where == "replace":
-            self._stop_import()
             self._queue.clear()
         settled = self._queue.settled
         first = entries[0]
@@ -366,55 +421,67 @@ class Remote:
         """Look for each line ("artist - song") and add the first result, in the
         background."""
         lines = [str(line).strip() for line in data["lines"]]
-        lines = [line for line in lines if line][:MAX_IMPORT]
-        if not lines:
+        songs = [spotify.Song(line, None) for line in lines if line]
+        if not songs:
             raise RemoteError("empty")
+        self._start_import(songs, self._where(data), data["guest"])
+
+    def _start_import(self, songs, where, guest, total=0):
+        """Returns how many will be looked for."""
+        total = max(total, len(songs))
+        songs = songs[:MAX_IMPORT]
+        if where == "replace":
+            self._stop_import()
         with self._lock:
             self._import_id += 1
             number = self._import_id
-            self._import = {"done": 0, "total": len(lines), "missing": []}
+            self._imports[number] = {
+                "done": 0, "total": len(songs), "missing": [],
+                "beyond": total - len(songs),
+            }  # fmt: skip
         threading.Thread(
-            target=self._run_import,
-            args=(number, lines, data.get("where") == "replace", data["guest"]),
-            daemon=True,
+            target=self._run_import, args=(number, songs, where, guest), daemon=True
         ).start()
+        return len(songs)
 
     def do_cancel(self, data):
         self._stop_import()
 
     def _stop_import(self):
         with self._lock:
-            self._import_id += 1
-            self._import = None
+            self._imports = {}
 
-    def _run_import(self, number, lines, replace, guest):
-        missing = []
-        for done, line in enumerate(lines, 1):
+    def _run_import(self, number, songs, where, guest):
+        last = None
+        for song in songs:
             try:
-                entries = search(line, 1)
+                entry = find_song(song)
             except RemoteError:
-                entries = []
-            for entry in entries:
-                entry.guest = guest
+                entry = None
             with self._lock:
-                if self._import_id != number:
+                progress = self._imports.get(number)
+                if not progress:
                     return
-                if entries:
-                    if replace:
-                        self._queue.clear()
-                    self._queue.add(entries)
-                    if replace:
-                        replace = False
-                        self._player.jump(entries[0])
-                else:
-                    missing.append(line[:100])
-                self._import = {
-                    "done": done, "total": len(lines), "missing": list(missing),
-                }  # fmt: skip
+                try:
+                    if entry:
+                        entry.guest = guest
+                        if not last:
+                            self._add([entry], where)
+                        elif where == "end":
+                            self._add([entry], "end")
+                        elif not self._queue.add([entry], after=last):
+                            raise RemoteError("full")
+                        last = entry
+                except RemoteError:
+                    entry = None
+                if not entry:
+                    progress["missing"].append(song.query[:100])
+                progress["done"] += 1
         time.sleep(8)
         with self._lock:
-            if self._import_id == number and not missing:
-                self._import = None
+            progress = self._imports.get(number)
+            if progress and not progress["missing"] and not progress["beyond"]:
+                del self._imports[number]
 
 
 def _no_constants(name):

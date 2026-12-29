@@ -314,11 +314,14 @@ class PlayQueue:
             self.version += 1
             return True
 
-    def add(self, entries, following=False):
-        """Add videos after the current one, or at the end. Returns how many."""
+    def add(self, entries, following=False, after=None):
+        """Add videos after the current one, after a given one (if it is still there)
+        or at the end. Returns how many."""
         with self._lock:
             entries = entries[: max(0, MAX_QUEUE - len(self.entries))]
             at = self._free if following else len(self.entries)
+            if after in self.entries:
+                at = max(self._free, self.entries.index(after) + 1)
             self.entries[at:at] = entries
             self.version += 1
             return len(entries)

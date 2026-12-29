@@ -3,6 +3,7 @@ import os
 import socket
 import stat
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -12,6 +13,7 @@ from unittest import mock
 import requests
 
 from catt import remote
+from catt import spotify
 from catt import tls
 from catt import tunnel
 from catt.error import CattUserError
@@ -273,10 +275,57 @@ class TestRemote(unittest.TestCase):
         self.assertEqual(self.ids(), "abcdxy")
         self.assertEqual(
             self.ask("/api/state").json()["import"],
-            {"done": 3, "total": 3, "missing": ["nothing"]},
+            {"done": 3, "total": 3, "missing": ["nothing"], "beyond": 0},
         )
         self.do("cancel")
         self.assertIsNone(self.ask("/api/state").json()["import"])
+
+    def test_spotify_list(self):
+        songs = [spotify.Song(name, 10) for name in ("x", "nothing", "y", "z")]
+        link = "https://open.spotify.com/playlist/" + "5" * 22
+        going = threading.Event()
+
+        def search(text, count):
+            if text == "y":
+                going.wait(5)
+            return entries(text * 11) if text != "nothing" else []
+
+        self.queue.give(self.queue.upcoming)
+        with (
+            mock.patch("catt.remote.search", search),
+            mock.patch("catt.spotify.fetch_songs", return_value=(songs, 104)),
+        ):
+            answer = self.do("add", link=link, where="now")
+            self.assertEqual(answer, {"importing": 4})
+            self.wait(lambda: self.server._remote._import["done"] == 2)
+            # It goes on with the first one while the rest is looked for.
+            self.assertEqual(self.ids(), "abxbcd")
+            self.assertEqual(self.queue.current.title, "x")
+            self.do("add", id="e" * 11, where="end")
+            going.set()
+            self.wait(lambda: self.server._remote._import["done"] == 4)
+        self.assertEqual(self.ids(), "abxyzbcde")
+        state = self.server._remote._import
+        self.assertEqual((state["missing"], state["beyond"]), (["nothing"], 100))
+
+    def test_two_lists_at_once(self):
+        with mock.patch("catt.remote.search", lambda text, count: entries(text * 11)):
+            self.do("import", lines=["x", "y"])
+            self.do("import", lines=["z"])
+            self.wait(lambda: self.server._remote._import["done"] == 3)
+        self.assertEqual(sorted(self.ids()), list("abcdxyz"))
+
+    def test_spotify_song(self):
+        link = "https://open.spotify.com/track/" + "5" * 22
+        found = [Entry(A, "loop", 3600), Entry(B, "song", 230)]
+        with mock.patch("catt.remote.search", return_value=found):
+            with mock.patch("catt.spotify.fetch_songs") as fetch:
+                fetch.return_value = ([spotify.Song("song", 200)], 1)
+                self.assertEqual(self.do("add", link=link, where="end"), {"added": 1})
+                self.assertEqual(self.queue.entries[-1].title, "song")
+                fetch.side_effect = spotify.SpotifyError("private")
+                answer = self.ask("/api/add", {"link": link})
+        self.assertEqual(answer.json(), {"error": "spotify_private"})
 
     def test_bad_requests(self):
         for path, body, code in (
@@ -285,6 +334,7 @@ class TestRemote(unittest.TestCase):
             ("/api/seek", "not json", 400),
             ("/api/seek", '{"position": NaN}', 400),
             ("/api/add", '{"id": "../../etc/x"}', 400),
+            ("/api/add", '{"id": "aaaaaaaaaaa", "where": "x"}', 400),
             ("/api/import", '{"lines": 3}', 400),
             ("/api/import", '{"lines": []}', 409),
             ("/api/nothing", "{}", 404),
