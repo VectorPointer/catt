@@ -577,6 +577,10 @@ class JoinedCast:
         self._subtitles = _Subtitles()
         # Whether another version of the video is being prepared.
         self.expects_change = False
+        # What is shown while the device has nothing of ours (see `sleep`), and what is
+        # asked for then: "play" or "stop".
+        self._asleep = None
+        self.wanted = None
         self._forget()
 
     def __getattr__(self, name):
@@ -606,7 +610,46 @@ class JoinedCast:
 
     @property
     def media_status(self):
+        return self._asleep or self.device_status
+
+    @property
+    def device_status(self):
         return self.translate(self._cst.media_status)
+
+    # --- when the device closes what was paused for too long ---
+
+    def sleep(self, content_id, position, duration):
+        """Look paused there, and only take note of what is asked for."""
+        self.wanted = None
+        self._asleep = SimpleNamespace(
+            content_id=content_id,
+            player_state="PAUSED",
+            idle_reason=None,
+            adjusted_current_time=position,
+            duration=duration,
+            current_subtitle_tracks=[],
+        )
+
+    def wake(self):
+        """Returns the position, that may have been changed."""
+        asleep, self._asleep = self._asleep, None
+        return asleep.adjusted_current_time
+
+    def play(self):
+        if self._asleep:
+            self.wanted = "play"
+        else:
+            self._cst.play()
+
+    def pause(self):
+        if not self._asleep:
+            self._cst.pause()
+
+    def kill(self, **options):
+        if self._asleep:
+            self.wanted = "stop"
+        else:
+            self._cst.kill(**options)
 
     def translate(self, status):
         with self._lock:
@@ -739,6 +782,12 @@ class JoinedCast:
 
     def seek(self, position):
         with self._lock:
+            asleep = self._asleep
+            if asleep:
+                asleep.adjusted_current_time = max(
+                    0, min(position, (asleep.duration or position + 1) - 1)
+                )
+                return
             if not self._url:
                 self._cst.seek(position)
                 return

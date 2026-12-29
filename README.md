@@ -104,6 +104,10 @@ The device goes on for some 10 seconds, with what it had downloaded. If the comp
 back within two minutes, `cast -H` or `-b` goes on from where it was. After that it
 ends, and `catt resume` can be used.
 
+The device also closes what has been paused for some 20 minutes. A YouTube video or
+playlist cast with `-H` waits then for up to 12 hours: press play (in a media widget, the
+remote...) and it is loaded again where it was. `catt stop` ends it.
+
 ### Remote for the phone (`--remote`, `catt remote`)
 
     catt cast -H --remote "https://www.youtube.com/watch?v=...&list=..."

@@ -26,7 +26,7 @@ STOPPED_WAIT = 2
 LOADING_WAIT = 8
 
 
-def _clock():
+def clock():
     # It goes on while the computer is suspended.
     return time.clock_gettime(time.CLOCK_BOOTTIME)
 
@@ -37,7 +37,7 @@ class Outage:
     def __init__(self, cst):
         self._cst = cst
         self._losses = cst.losses
-        self._last = _clock()
+        self._last = clock()
         self._forget()
 
     def _forget(self):
@@ -51,7 +51,7 @@ class Outage:
 
     def _check(self):
         """None if all is right, "waiting" for the device, or "back"."""
-        now, last = _clock(), self._last
+        now, last = clock(), self._last
         self._last = now
         connected, losses = self._cst.is_connected, self._cst.losses
         if now - last > ASLEEP or losses != self._losses or not connected:

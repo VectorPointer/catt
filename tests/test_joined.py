@@ -70,6 +70,13 @@ class Device:
     def kill(self):
         pass
 
+    def prep_app(self):
+        self.app_active = True
+
+    def close_app(self):
+        self.app_active = False
+        self.url, self.state, self.now = None, "UNKNOWN", 0
+
 
 def stream(folder, name, lengths, segments=(), is_song=False):
     """A prepared video, with (empty) segments of those lengths."""
@@ -421,6 +428,10 @@ class TestQueue(Base):
                         self.ready.clear()
                         threading.Thread(target=self.wait, daemon=True).start()
 
+            def stop(self):
+                super().stop()
+                self.stopped = True
+
             def wait(self):
                 slow[self.entry.video_id].wait(5)
                 self.ready.set()
@@ -436,6 +447,7 @@ class TestQueue(Base):
             patch = mock.patch("catt.queue_player." + name, value)
             patch.start()
             self.addCleanup(patch.stop)
+        self.store = store
         player = queue_player.QueuePlayer(
             self.device, None, PlayQueue(entries(A, B, C)), lambda: None, 1,
             on_playing=lambda s: titles.append(s.video_id),
@@ -552,6 +564,98 @@ class TestQueue(Base):
         thread.join(5)
         self.assertFalse(thread.is_alive())
         self.assertIsNone(player.cst._folder)
+
+    def pause(self, player, titles, at, minutes):
+        """Pause for a while, until the device closes it."""
+        now = [1000.0]
+        patch = mock.patch("catt.queue_player.clock", lambda: now[0])
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.wait(lambda: titles == [A] and player._preload)
+        self.wait(lambda: player._preload.ready.is_set())
+        self.device.now, self.device.state = at, "PAUSED"
+        time.sleep(0.1)
+        now[0] += minutes * 60
+        self.device.close_app()
+
+    def test_a_long_pause(self):
+        player, thread, titles = self.player(12)
+        self.pause(player, titles, 20, 21)
+        self.wait(lambda: player.cst._asleep)
+        time.sleep(0.1)
+        status = player.cst.media_status
+        self.assertEqual(
+            (status.player_state, player.cst._asleep.duration), ("PAUSED", 60)
+        )
+        self.assertEqual(status.adjusted_current_time, 20)
+        self.assertEqual(len(self.device.loaded), 1)
+        player.cst.seek(25)
+        player.cst.play()
+        self.wait(lambda: len(self.device.loaded) == 2)
+        self.assertEqual(self.device.loaded[1][1], 25)
+        self.assertTrue(self.device.app_active)
+        self.assertIsNone(player.cst._asleep)
+        # It is the same one: it isn't announced again, and the queue goes on.
+        self.assertEqual(titles, [A])
+        self.wait(lambda: player._preload and player._preload.ready.is_set())
+        player.request("next")
+        self.wait(lambda: player.mixing)
+        self.device.now = player.cst._parts[1].start + 0.1
+        self.wait(lambda: titles == [A, B])
+
+    def test_next_after_a_long_pause(self):
+        player, thread, titles = self.player(12)
+        self.pause(player, titles, 20, 21)
+        self.wait(lambda: player.cst._asleep)
+        time.sleep(0.1)
+        player.request("next")
+        self.wait(lambda: titles == [A, B])
+        self.assertEqual(self.device.loaded[1][1], 0)
+
+    def test_previous_after_a_long_pause(self):
+        player, thread, titles = self.player(12)
+        self.pause(player, titles, 20, 21)
+        self.wait(lambda: player.cst._asleep)
+        time.sleep(0.1)
+        player.request("previous")
+        self.wait(lambda: len(self.device.loaded) == 2)
+        self.assertEqual((self.device.loaded[1][1], titles), (0, [A]))
+
+    def test_prepared_again_after_a_long_pause(self):
+        with mock.patch("catt.queue_player.LONG_VIDEO", 50):
+            player, thread, titles = self.player(12)
+            first = None
+            self.pause(player, titles, 20, 21)
+            self.wait(lambda: player.cst._asleep)
+            first = player._playing
+            self.wait(lambda: first.stopped)
+            player.cst.play()
+            self.wait(lambda: len(self.device.loaded) == 2)
+            self.wait(lambda: player._playing is not first)
+        self.assertEqual(self.device.loaded[1][1], 20)
+        self.assertEqual(player._playing.entry.video_id, A)
+
+    def test_stopped_after_a_pause(self):
+        player, thread, titles = self.player(12)
+        self.pause(player, titles, 20, 21)
+        self.wait(lambda: player.cst._asleep)
+        player.cst.kill()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+
+    def test_stopped_in_a_short_pause(self):
+        player, thread, titles = self.player(12)
+        self.pause(player, titles, 20, 3)
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+
+    def test_the_queue_is_kept_at_the_end_of_a_video(self):
+        player, thread, titles = self.player(12)
+        self.pause(player, titles, 45, 3)
+        thread.join(5)
+        args, options = self.store.save.call_args
+        self.assertEqual((args[0], args[3]), ("youtube:" + B, 0))
+        self.assertEqual(options["queue"], player._queue_id)
 
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is needed")

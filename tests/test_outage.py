@@ -18,7 +18,7 @@ NOTHING = status("UNKNOWN", content_id=None)
 class TestOutage(unittest.TestCase):
     def setUp(self):
         self.now = 100
-        patch = mock.patch("catt.outage._clock", lambda: self.now)
+        patch = mock.patch("catt.outage.clock", lambda: self.now)
         patch.start()
         self.addCleanup(patch.stop)
         self.cst = mock.Mock(losses=0, is_connected=True, other_app=False)

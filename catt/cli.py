@@ -1436,6 +1436,8 @@ def play_toggle(settings):
 def stop(settings, force):
     cst = setup_cast(settings["selected_device"])
     cst.kill(force=force)
+    # The catt that was casting may be waiting, after a long pause.
+    instances.claim(cst.device_id, stay_alive=False)
 
 
 @cli.command(short_help="Rewind a video by TIME duration.")

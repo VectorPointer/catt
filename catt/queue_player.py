@@ -6,6 +6,7 @@ import time
 
 import click
 import requests
+from pychromecast.error import PyChromecastError
 
 from . import captions
 from . import lyrics
@@ -20,8 +21,10 @@ from .hq_stream import HLS_MEDIA_INFO
 from .hq_stream import HQStream
 from .joined import JoinedCast
 from .mpris import MprisBridge
+from .outage import clock
 from .outage import Outage
 from .playqueue import RESTART_AFTER
+from .resume import END_MARGIN as FORGET_MARGIN
 from .resume import resume_key
 from .stream_info import StreamInfo
 from .util import echo_thumbnail
@@ -38,6 +41,11 @@ DELAY_SETTLES = 1.2
 # For a change of the lyrics mode to be applied.
 MODE_WAIT = 0.7
 SAVE_INTERVAL = 5
+# The device closes what has been paused for some 20 minutes. If it was paused for this
+# long, that is why it is gone: nobody has stopped it.
+LONG_PAUSE = 10 * 60
+# For how long it can go on then.
+LONGEST_SLEEP = 12 * 60 * 60
 # Give up after this many videos in a row that can't be played: it is probably
 # not their fault (no network, YouTube changed something...).
 MAX_FAILURES = 4
@@ -456,6 +464,9 @@ class QueuePlayer:
                 if outcome == "again":
                     # The app may have been closed.
                     self.cst.prep_app()
+                    if current.stopped:
+                        entry = self.queue.current
+                        current = self._prepare(lambda: entry)
                     continue
                 current = self._move(outcome)
                 if current is None:
@@ -619,6 +630,7 @@ class QueuePlayer:
                 prepared.stop()
                 return reason
             if prepared.drawing and not prepared.ready.is_set():
+                self._swap_position = swapped_at
                 return "quick"
         if prepared.error:
             return "failed"
@@ -689,7 +701,14 @@ class QueuePlayer:
             sponsorblock.Skipper(prepared.segments) if prepared.segments else None
         )
         self._show(prepared, content_id)
-        return self._follow(prepared, content_id, key, position)
+        while True:
+            outcome = self._follow(prepared, content_id, key, position)
+            if outcome == "asleep":
+                outcome = self._sleep(prepared, content_id)
+            if outcome != "awake":
+                return outcome
+            position = self._swap_position
+            self._swap_position = None
 
     def _show_captions(self, prepared, content_id):
         tracks, lyrics_track = self.cst.tracks_of(prepared)
@@ -784,13 +803,35 @@ class QueuePlayer:
         last_check = time.monotonic()
 
         def save():
+            following = self.queue.upcoming
+            if following and duration and position >= duration - FORGET_MARGIN:
+                # This one is over, but not the queue.
+                resume_store.forget(key)
+                resume_store.save(
+                    "youtube:" + following.video_id, following.queue_url,
+                    following.title, 0, following.duration, hq=True,
+                    queue=self._queue_id, played=self._played,
+                )  # fmt: skip
+                return
             resume_store.save(
                 key, entry.queue_url, stream.video_title, position, duration, hq=True,
                 queue=self._queue_id, played=self._played,
             )  # fmt: skip
 
+        def stopped():
+            save()
+            if (
+                paused
+                and clock() - paused_since > LONG_PAUSE
+                and not self.cst.other_app
+                and not self._superseded()
+            ):
+                self._swap_position = position
+                return "asleep"
+            return "stopped"
+
         gone = 0
-        paused = False
+        paused, paused_since = False, None
         outage = Outage(self.cst)
         outcome = None
         try:
@@ -807,7 +848,15 @@ class QueuePlayer:
                 state = status.player_state
                 ours = status.content_id == content_id
                 unfinished = not duration or position < duration - UNFINISHED
-                verdict = outage.judge(status, ours, unfinished, paused)
+                try:
+                    verdict = outage.judge(status, ours, unfinished, paused)
+                except CastError:
+                    if not paused:
+                        raise
+                    # There is no hurry.
+                    save()
+                    self._swap_position = position
+                    return "asleep"
                 if verdict == "reload":
                     click.echo(
                         "Connected again, going on from {}.".format(
@@ -834,13 +883,11 @@ class QueuePlayer:
                         return self._after(
                             "finished" if status.idle_reason == "FINISHED" else "failed"
                         )
-                    save()
-                    return "stopped"
+                    return stopped()
                 # An incomplete status may come in between: insist.
                 gone = 0 if ours and state != "UNKNOWN" else gone + 1
                 if gone and (gone > 10 or not self.cst.app_active):
-                    save()
-                    return "stopped"
+                    return stopped()
                 if gone:
                     continue
                 since = self._superseded()
@@ -852,7 +899,10 @@ class QueuePlayer:
                 if now - seeked_at > 1 and status.adjusted_current_time is not None:
                     position = status.adjusted_current_time
                 duration = status.duration or duration
-                paused = state == "PAUSED"
+                if state != "PAUSED":
+                    paused = False
+                elif not paused:
+                    paused, paused_since = True, clock()
                 command, self._command = self._command, None
                 if command == "previous" and (
                     position > RESTART_AFTER + self._intro_end(prepared)
@@ -907,6 +957,61 @@ class QueuePlayer:
         finally:
             if outcome != "swap":
                 self._drop_swap()
+
+    def _sleep(self, prepared, content_id):
+        """The device has closed the video after a long pause. Wait until somebody
+        wants to go on. Returns how, or "awake" if it was still there."""
+        duration = prepared.stream.duration
+        self.cst.sleep(content_id, self._swap_position, duration)
+        click.echo("Closed by the device after a long pause: press play to go on.")
+        if (duration or 0) > LONG_VIDEO or not prepared.complete:
+            # It takes memory; and its links will have expired.
+            prepared.stop()
+        if self._preload and not self._preload.complete:
+            self._preload.stop()
+            self._preload = None
+        since = clock()
+        self._command = None
+        while True:
+            self._wake.wait(POLL_INTERVAL)
+            self._wake.clear()
+            if (
+                self._superseded()
+                or self.cst.wanted == "stop"
+                or self.cst.other_app
+                or clock() - since > LONGEST_SLEEP
+            ):
+                self.cst.wake()
+                return "stopped"
+            status = self.cst.device_status
+            if (
+                status.content_id == content_id
+                and status.player_state in ("PLAYING", "PAUSED")
+                and not prepared.stopped
+            ):
+                self._swap_position = self.cst.wake()
+                return "awake"
+            command, self._command = self._command, None
+            if not command and self.cst.wanted != "play":
+                continue
+            self.cst.wanted = None
+            click.echo("Going on after a long pause...")
+            try:
+                self.cst.prep_app()
+            except (CastError, PyChromecastError) as e:
+                echo_warning("The device doesn't answer: {}".format(e))
+                continue
+            position = self.cst.wake()
+            if command == "previous" and (
+                position > RESTART_AFTER + self._intro_end(prepared)
+                or not self.queue.has_previous
+            ):
+                command, position = None, 0
+            if command:
+                self._swap_position = None
+                return command
+            self._swap_position = position
+            return "again"
 
     def _after(self, outcome):
         """Where to go when the video ends by itself."""
