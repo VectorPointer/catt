@@ -34,7 +34,9 @@ from urllib.parse import parse_qs
 from urllib.parse import urlparse
 
 import requests
+from urllib3.exceptions import HTTPError
 
+from . import loudness
 from .error import CattUserError
 from .error import FormatError
 
@@ -51,6 +53,9 @@ READY_TIMEOUT = 60
 FULL_REMUX_WAIT = 90
 # Seconds of progress to measure before estimating whether it will make it.
 ESTIMATE_AFTER = 8
+# To correct the volume, all the audio has to be downloaded first. Longer than this,
+# it isn't worth the wait.
+MAX_LEVELLED = 20 * 60
 HLS_CONTENT_TYPE = "application/x-mpegurl"
 # Tells the Chromecast receiver that the HLS segments are MPEG-TS
 # with muxed audio and video.
@@ -304,7 +309,9 @@ class HQStream:
     # Whether it has no end: then it can't be waited for.
     live = False
 
-    def __init__(self, video_format, audio_format, local_ip, port, duration=None):
+    def __init__(self, video_format, audio_format, local_ip, port, duration=None,
+                 level=False):  # fmt: skip
+        """`level`: make it as loud as the others (see loudness.py)."""
         if not shutil.which("ffmpeg"):
             raise CattUserError("High quality casting requires ffmpeg to be installed")
         self.video_format = video_format
@@ -312,6 +319,7 @@ class HQStream:
         self.local_ip = local_ip
         self.port = port
         self.duration = duration
+        self.level = level and bool(duration) and duration <= MAX_LEVELLED
         self._dir = None
         self._servers = []
         self._ffmpeg = None
@@ -439,11 +447,34 @@ class HQStream:
             arg for name in tracks for arg in ("-i", f"http://127.0.0.1:{port}/{name}")
         ]
 
+    def _download_audio(self, url):
+        """The audio track in a file, or None if it fails."""
+        path = os.path.join(self._dir, "audio")
+        try:
+            with requests.get(url, stream=True, timeout=60) as resp:
+                with open(path, "wb") as f:
+                    shutil.copyfileobj(resp.raw, f, 1024 * 1024)
+                size = int(resp.headers["Content-Length"])
+        except (requests.RequestException, HTTPError, OSError):
+            return None
+        return path if os.path.getsize(path) == size else None
+
+    def _codec_args(self, inputs):
+        """How to encode the tracks: the video as it is, and the audio too unless its
+        volume is corrected. Its input (the last one) is replaced by a file then."""
+        audio = ["-c:a", "copy"]
+        path = self._download_audio(inputs[-1]) if self.level else None
+        if path:
+            inputs[-1] = path
+            audio = loudness.codec_args(path)
+        return ["-c:v", "copy", *audio]
+
     def _ffmpeg_args(self):
         """ffmpeg input, mapping and codec arguments (before the HLS output)."""
+        inputs = self._proxy_inputs("video", "audio")
+        codecs = self._codec_args(inputs)
         return [
-            *self._proxy_inputs("video", "audio"),
-            "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+            *inputs, "-map", "0:v:0", "-map", "1:a:0", *codecs,
             # Repeat SPS/PPS on every keyframe: YouTube streams also use non-IDR
             # keyframes, and segments starting on one would otherwise lack them,
             # so the Chromecast stalls forever when seeking (or skipping) there.

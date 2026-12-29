@@ -98,6 +98,11 @@ the next one, sound and picture, leaving out the silence around them. This means
   going back to the previous video, loads it, which takes a few seconds. So do videos
   over 20 minutes.
 
+Songs are played equally loud, whatever the volume they were published with: it is
+corrected for the whole song, as YouTube's own player does. Only the audio of those that
+need it is encoded again. Videos that aren't music, or over 20 minutes, are left as they
+are.
+
 ### If the computer is suspended or loses the network
 
 The device goes on for some 10 seconds, with what it had downloaded. If the computer is

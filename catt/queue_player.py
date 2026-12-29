@@ -216,7 +216,10 @@ class Prepared(threading.Thread):
                 if self._base or self._cancelled:
                     raise
                 echo_warning("Could not show the lyrics: {}".format(e))
-        hq = HQStream(*formats, stream.local_ip, self.port, duration=stream.duration)
+        hq = HQStream(
+            *formats, stream.local_ip, self.port, duration=stream.duration,
+            level=self.is_song,
+        )  # fmt: skip
         hq.start()
         self._add_tracks(hq)
         return hq

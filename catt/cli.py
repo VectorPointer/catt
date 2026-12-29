@@ -671,8 +671,9 @@ def _cast(
         if formats:
             fail_if_no_ip(stream.local_ip)
             hq_stream = HQStream(
-                *formats, stream.local_ip, stream.port, duration=stream.duration
-            )
+                *formats, stream.local_ip, stream.port, duration=stream.duration,
+                level=is_song(stream.info or {}),
+            )  # fmt: skip
             _prepare_hls(hq_stream, "Remuxing")
         else:
             hq_stream, remote_url = _relay(stream, video_url)

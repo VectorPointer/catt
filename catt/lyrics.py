@@ -646,7 +646,8 @@ class LyricsStream(HQStream):
     """A song with its cover and lyrics as the video, served as HLS."""
 
     def __init__(self, lyrics, info, audio_format, local_ip, port, square=False):
-        super().__init__(None, audio_format, local_ip, port, duration=info["duration"])
+        super().__init__(None, audio_format, local_ip, port, duration=info["duration"],
+                         level=True)  # fmt: skip
         self.lyrics = lyrics
         self.info = info
         self.square = square
@@ -775,8 +776,10 @@ class LyricsStream(HQStream):
         except (requests.RequestException, OSError) as e:
             raise FormatError("could not get the cover: {}".format(e))
         super()._wait_until_available()
+        inputs = self._proxy_inputs("audio")
+        codecs = self._codec_args(inputs)
         return [
-            "-f", "concat", "-i", parts, *self._proxy_inputs("audio"),
-            "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+            "-f", "concat", "-i", parts, *inputs,
+            "-map", "0:v:0", "-map", "1:a:0", *codecs,
             "-bsf:v", "h264_mp4toannexb,dump_extra=freq=keyframe",
         ]  # fmt: skip
