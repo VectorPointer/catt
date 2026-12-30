@@ -63,6 +63,7 @@ from . import watched
 from .resume import resume_key
 from .subs_info import SubsInfo
 from .util import echo_json
+from .util import echo_progress
 from .util import echo_status
 from .util import echo_thumbnail
 from .util import echo_warning
@@ -427,14 +428,15 @@ def _prepare_hls(hq_stream, verb):
     """Start ffmpeg and wait (a bounded time) for the whole stream to be ready."""
     click.echo("{} {} with ffmpeg...".format(verb, hq_stream.description))
     show = sys.stderr.isatty()
+
+    def on_progress(done):
+        echo_progress(done)
+        if show:
+            click.echo(f"\r  {done:4.0%}", nl=False, err=True)
+
     try:
         hq_stream.start()
-        done = hq_stream.wait_until_remuxed(
-            FULL_REMUX_WAIT,
-            on_progress=lambda p: (
-                show and click.echo(f"\r  {p:4.0%}", nl=False, err=True)
-            ),
-        )
+        done = hq_stream.wait_until_remuxed(FULL_REMUX_WAIT, on_progress)
     except BaseException:
         hq_stream.stop()
         raise

@@ -421,7 +421,7 @@ class TestQueue(Base):
                     made = stream(folder, self.entry.video_id, [5] * parts)
                     self.hq = made.hq
                     self.hq.succeeded, self.hq.description = True, "HD"
-                    self.hq.wait_until_remuxed = lambda timeout: True
+                    self.hq.wait_until_remuxed = lambda *args: True
                     self.stream.local_ip = "127.0.0.1"
                     self.stream.duration = 5 * parts
                     if self.entry.video_id in slow:

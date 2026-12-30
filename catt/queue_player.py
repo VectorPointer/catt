@@ -28,6 +28,7 @@ from .playqueue import RESTART_AFTER
 from .resume import END_MARGIN as FORGET_MARGIN
 from .resume import resume_key
 from .stream_info import StreamInfo
+from .util import echo_progress
 from .util import echo_thumbnail
 from .util import echo_warning
 from .util import human_time
@@ -680,7 +681,8 @@ class QueuePlayer:
             if first:
                 click.echo("Remuxing {} with ffmpeg...".format(hq.description))
             try:
-                if not hq.wait_until_remuxed(FULL_REMUX_WAIT) and first:
+                on_progress = echo_progress if first else None
+                if not hq.wait_until_remuxed(FULL_REMUX_WAIT, on_progress) and first:
                     echo_warning(
                         "Remuxing is taking long, starting playback early: seeking "
                         "will be limited to the part ready so far"

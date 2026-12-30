@@ -25,6 +25,12 @@ def echo_thumbnail(url):
         click.echo("Thumbnail: {}".format(url))
 
 
+def echo_progress(fraction):
+    """The same, of what is left before it can be played."""
+    if os.environ.get("CATT_SHOW_PROGRESS"):
+        click.echo("Progress: {:.0%}".format(fraction))
+
+
 def echo_status(status):
     if status.get("title"):
         click.echo("Title: {}".format(status["title"]))
