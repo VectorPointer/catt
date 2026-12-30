@@ -111,6 +111,16 @@ def track_name(name):
     return parts[0] if len(set(parts)) == 1 and parts[0] else match[2] or match[1]
 
 
+def original_language(info):
+    """Of a YouTube video, among its dubs ("en"), or None if it isn't known."""
+    formats = info.get("formats") or ()
+    for f in formats:
+        if f.get("language") and (f.get("language_preference") or 0) > 0:
+            return f["language"].split("-")[0]
+    spoken = {f["language"].split("-")[0] for f in formats if f.get("language")}
+    return spoken.pop() if len(spoken) == 1 else None
+
+
 def auto_tracks(info):
     """The automatic captions of a YouTube video, for the languages without proper
     subtitles. Only what YouTube transcribed from the audio, or from its dubs: it
@@ -120,14 +130,9 @@ def auto_tracks(info):
         for lang, formats in (info.get("automatic_captions") or {}).items()
         if lang.endswith("-orig")
     }
-    original = next(
-        (
-            f["language"].split("-")[0]
-            for f in info.get("formats") or ()
-            if f.get("language") and (f.get("language_preference") or 0) > 0
-        ),
-        next(iter(spoken)) if len(spoken) == 1 else None,
-    )
+    original = original_language(info)
+    if not original and len(spoken) == 1:
+        original = next(iter(spoken))
     written = {lang.split("-")[0] for lang in info.get("subtitles") or ()}
     result = []
     for lang in dict.fromkeys((original, *AUTO_LANGUAGES)):

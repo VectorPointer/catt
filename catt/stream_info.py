@@ -62,6 +62,7 @@ class StreamInfo:
         self.port = random.randrange(45000, 47000) if cast_info else None
         self.media_info = None
         self.auto_tracks = []
+        self.original_language = None
         self._is_ultra = False
 
         if "://" in video_url:
@@ -114,6 +115,7 @@ class StreamInfo:
                         )
 
             self.auto_tracks = captions.auto_tracks(self._preinfo)
+            self.original_language = captions.original_language(self._preinfo)
 
             model = (
                 (cast_info.manufacturer, cast_info.model_name) if cast_info else None
