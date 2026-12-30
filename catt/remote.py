@@ -229,7 +229,7 @@ class Remote:
         self._player = player
         self._queue = player.queue
         self._cst = player.cst
-        # Whose private playlists can be added.
+        # Whose private playlists can be added, except by guests.
         self._browser = browser
         # The progress of each list being added, by number.
         self._imports = {}
@@ -377,7 +377,9 @@ class Remote:
                 raise RemoteError("not_found")
             entries = [entry]
         elif link:
-            entries = from_link(link, self._browser)
+            # A guest can't read the private playlists, not even by knowing their name
+            # (those of what is liked or to be watched later have the same for all).
+            entries = from_link(link, None if data["guest"] else self._browser)
         else:
             video_id = str(data["id"])
             if not re.fullmatch(r"[\w-]{11}", video_id):

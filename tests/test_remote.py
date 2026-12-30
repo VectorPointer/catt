@@ -253,6 +253,15 @@ class TestRemote(unittest.TestCase):
         other = self.ask("/api/add", {"link": "https://example.com/x"})
         self.assertEqual(other.json(), {"error": "not_youtube"})
 
+    def test_guests_do_not_use_the_account(self):
+        self.server._remote._browser = ("brave",)
+        link = {"link": "https://www.youtube.com/playlist?list=LL", "guest": False}
+        for headers, account in (({}, ("brave",)), ({"X-Forwarded-For": "1"}, None)):
+            with mock.patch("catt.remote.fetch_entries") as fetch:
+                fetch.return_value = ("list", entries(B))
+                self.assertEqual(self.ask("/api/add", link, **headers).status_code, 200)
+            self.assertEqual(fetch.call_args.args[2], account)
+
     def test_links_of_the_phone(self):
         for url in (
             "https://youtu.be/aaaaaaaaaaa?si=xyz",

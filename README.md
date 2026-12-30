@@ -161,6 +161,7 @@ a free account, but nothing in the phone. Set it up once, and use plain `--remot
 `catt remote` finds it and prints its address. `tailscale funnel --https=443 off`
 removes it.
 
+Your private playlists can only be added from the local network, not through a tunnel.
 With `--mark-watched`, what is added through a tunnel, and what is recommended after it,
 is not marked as watched: it may be somebody else's. What is added from the local
 network is.
