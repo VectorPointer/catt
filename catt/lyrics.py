@@ -367,13 +367,20 @@ def _vtt_time(seconds):
 
 
 def to_vtt(lyrics):
-    cues = ["WEBVTT"]
-    for start, end, text, _ in lyrics.lines:
+    return write_vtt(
+        (start, min(end, start + 10), text) for start, end, text, _ in lyrics.lines
+    )
+
+
+def write_vtt(cues):
+    blocks = ["WEBVTT"]
+    for start, end, text in cues:
         if text:
             text = text.replace("&", "&amp;").replace("<", "&lt;")
-            end = min(end, start + 10)
-            cues.append("{} --> {}\n{}".format(_vtt_time(start), _vtt_time(end), text))
-    return "\n\n".join(cues) + "\n"
+            blocks.append(
+                "{} --> {}\n{}".format(_vtt_time(start), _vtt_time(end), text)
+            )
+    return "\n\n".join(blocks) + "\n"
 
 
 # --- full screen ---

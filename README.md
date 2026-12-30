@@ -202,6 +202,11 @@ previous one plays.
 For desktop widgets, `$XDG_RUNTIME_DIR/catt/now-playing.json` has the lyrics and
 subtitle tracks of what is being cast with `-H`; `catt subs` switches between them.
 
+YouTube's automatic captions are offered too ("(auto)" in their name), in the
+language of the video, English and Spanish, when there are no proper subtitles in
+that language. English and Spanish need the video to have a dub in them: YouTube
+rejects most requests for its machine translations.
+
 ### Local videos: MKV, HEVC, AC3/DTS, picking tracks
 
 The Chromecast only plays MP4/WebM with H.264 (up to 1080p30 or 720p60) or

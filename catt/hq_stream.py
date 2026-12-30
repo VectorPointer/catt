@@ -337,9 +337,10 @@ class HQStream:
         os.replace(path + ".tmp", path)
         return f"http://{self.local_ip}:{self.port}/{name}"
 
-    def add_download(self, name, url):
+    def add_download(self, name, url, convert=None):
         """Like add_file, with a remote file: downloaded when it is asked for (it
-        may lack the CORS headers the receiver requires)."""
+        may lack the CORS headers the receiver requires). `convert`: what to do
+        with its text."""
         lock = threading.Lock()
 
         def download():
@@ -350,7 +351,7 @@ class HQStream:
                     resp = requests.get(url, timeout=20)
                     resp.raise_for_status()
                     resp.encoding = "utf-8"
-                    self.add_file(name, resp.text)
+                    self.add_file(name, convert(resp.text) if convert else resp.text)
                 except (requests.RequestException, OSError):
                     # It is answered with a 404.
                     pass

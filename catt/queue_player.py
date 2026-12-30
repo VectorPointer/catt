@@ -20,6 +20,7 @@ from .hq_stream import HLS_CONTENT_TYPE
 from .hq_stream import HLS_MEDIA_INFO
 from .hq_stream import HQStream
 from .joined import JoinedCast
+from .joined import parse_subtitles
 from .mpris import MprisBridge
 from .outage import clock
 from .outage import Outage
@@ -68,6 +69,11 @@ SWAP_FIRST = 45
 UNFINISHED = 10
 # Without news from the device this long after the end, take it as ended.
 OVERDUE = 15
+
+
+def _tidy_auto(srt):
+    """Automatic captions, ready for the device."""
+    return lyrics.write_vtt(captions.pair_lines(parse_subtitles(srt)))
 
 
 class Prepared(threading.Thread):
@@ -240,6 +246,13 @@ class Prepared(threading.Thread):
                     "subs{}.vtt".format(track["trackId"]), track["trackContentId"]
                 )
             self.tracks.append(track)
+        for track in self.stream.auto_tracks:
+            url = hq.add_download(
+                "subs{}.vtt".format(track["trackId"]),
+                track["trackContentId"],
+                _tidy_auto,
+            )
+            self.tracks.append({**track, "trackContentId": url})
         self._add_lyrics(hq)
 
     def _add_lyrics(self, hq):

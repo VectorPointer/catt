@@ -25,6 +25,11 @@ DEFAULT_MODE = "auto"
 MAX_DELAY = 60
 
 LYRICS_TRACK = 1000
+# Automatic captions, offered besides those in the language of the video.
+AUTO_LANGUAGES = ("en", "es")
+AUTO_TRACKS = 500
+# Two lines that start further apart than this (seconds) are not shown together.
+PAIR_GAP = 5
 SETTLE_TIME = 5
 TEXT_STYLE = {
     "backgroundColor": "#00000000",
@@ -104,6 +109,55 @@ def track_name(name):
         return name
     parts = match[2].split(" - ")
     return parts[0] if len(set(parts)) == 1 and parts[0] else match[2] or match[1]
+
+
+def auto_tracks(info):
+    """The automatic captions of a YouTube video, for the languages without proper
+    subtitles. Only what YouTube transcribed from the audio, or from its dubs: it
+    refuses (error 429) most requests for its translations."""
+    spoken = {
+        lang[: -len("-orig")]: formats
+        for lang, formats in (info.get("automatic_captions") or {}).items()
+        if lang.endswith("-orig")
+    }
+    original = next(
+        (
+            f["language"].split("-")[0]
+            for f in info.get("formats") or ()
+            if f.get("language") and (f.get("language_preference") or 0) > 0
+        ),
+        next(iter(spoken)) if len(spoken) == 1 else None,
+    )
+    written = {lang.split("-")[0] for lang in info.get("subtitles") or ()}
+    result = []
+    for lang in dict.fromkeys((original, *AUTO_LANGUAGES)):
+        best = next((f for f in spoken.get(lang, ()) if f.get("ext") == "srt"), None)
+        if best and lang not in written:
+            name = (best.get("name") or lang).replace(" (Original)", "")
+            number = AUTO_TRACKS + len(result)
+            result.append(
+                text_track(number, best["url"], "{} (auto)".format(name), lang)
+            )
+    return result
+
+
+def pair_lines(cues):
+    """Automatic captions come line by line, each one overlapping the next: show
+    them two by two instead. `cues`: [(start, end, text)]."""
+    groups = []
+    for start, end, text in cues:
+        last = groups[-1] if groups else None
+        if last and len(last) == 1 and start < min(last[0][1], last[0][0] + PAIR_GAP):
+            last.append((start, end, text))
+        else:
+            groups.append([(start, end, text)])
+    result = []
+    for group, following in zip(groups, groups[1:] + [None]):
+        end = max(cue[1] for cue in group)
+        if following:
+            end = min(end, following[0][0])
+        result.append((group[0][0], end, "\n".join(cue[2] for cue in group)))
+    return result
 
 
 def info_path():

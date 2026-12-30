@@ -268,7 +268,7 @@ class FakePrepared:
             self.stream = SimpleNamespace(
                 video_url=vid, video_title=vid[0], video_id=vid, port=1, start_time=None,
                 guessed_content_type=None, video_thumbnail=None, stream_type="BUFFERED",
-                media_info=None, uploader="x", duration=10, is_local_file=False,
+                media_info=None, auto_tracks=[], uploader="x", duration=10, is_local_file=False,
                 extractor="youtube",
             )  # fmt: skip
         self.ready.set()

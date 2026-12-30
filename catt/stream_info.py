@@ -3,6 +3,7 @@ from pathlib import Path
 
 import yt_dlp
 
+from . import captions
 from .error import ExtractionError
 from .error import FormatError
 from .error import PlaylistError
@@ -60,6 +61,7 @@ class StreamInfo:
         self.local_ip = get_local_ip(cast_info.host) if cast_info else None
         self.port = random.randrange(45000, 47000) if cast_info else None
         self.media_info = None
+        self.auto_tracks = []
         self._is_ultra = False
 
         if "://" in video_url:
@@ -110,6 +112,8 @@ class StreamInfo:
                                 "name": f"[{lang}] " + best["name"],
                             }
                         )
+
+            self.auto_tracks = captions.auto_tracks(self._preinfo)
 
             model = (
                 (cast_info.manufacturer, cast_info.model_name) if cast_info else None
