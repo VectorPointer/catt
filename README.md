@@ -200,7 +200,8 @@ Drawing them takes some 10 seconds per song; in a playlist, it is done while the
 previous one plays.
 
 For desktop widgets, `$XDG_RUNTIME_DIR/catt/now-playing.json` has the lyrics and
-subtitle tracks of what is being cast with `-H`; `catt subs` switches between them.
+subtitle tracks of what is being cast with `-H`, with the address of their text
+(WebVTT); `catt subs` switches between them.
 
 YouTube's automatic captions are offered too ("(auto)" in their name), in the
 language of the video, English and Spanish, when there are no proper subtitles in

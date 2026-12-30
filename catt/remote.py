@@ -278,7 +278,8 @@ class Remote:
             "lyrics_found": playing and playing.lyrics_kind,
             "lyrics_delay": captions.get_delay(current.video_id),
             "subtitles": [
-                {**track, "lyrics": track["id"] == lyrics} for track in tracks
+                {"id": t["id"], "name": t["name"], "lyrics": t["id"] == lyrics}
+                for t in tracks
             ],
             "subtitle": shown,
             "import": self._import,

@@ -199,7 +199,11 @@ class Captions:
             "lyrics": lyrics,
             "full_screen": full_screen,
             "lyrics_track": lyrics_track,
-            "tracks": [{"id": t["trackId"], "name": t["name"]} for t in tracks],
+            "tracks": [
+                # The url has all its text.
+                {"id": t["trackId"], "name": t["name"], "url": t.get("trackContentId")}
+                for t in tracks
+            ],
             "active": self._active(self._cst.media_status),
         }
         self._write()

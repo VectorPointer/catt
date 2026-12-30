@@ -702,7 +702,7 @@ class JoinedCast:
                     continue
                 if slot == LYRICS_SLOT:
                     lyrics = number
-                result.append({"trackId": number, "name": name})
+                result.append({**track, "trackId": number, "name": name})
             return result, lyrics
 
     # --- playing ---
