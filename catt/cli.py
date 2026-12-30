@@ -64,6 +64,7 @@ from .resume import resume_key
 from .subs_info import SubsInfo
 from .util import echo_json
 from .util import echo_progress
+from .util import echo_started
 from .util import echo_status
 from .util import echo_thumbnail
 from .util import echo_warning
@@ -812,6 +813,7 @@ def _cast(
                 raise CliError("Playback of {} file has failed".format(local_or_remote))
             _RUN["playing"] = True
             click.echo(announcement)
+            echo_started()
             if hq_stream:
                 published = captions.Captions(cst)
                 published.show(content_id, media_info.get("tracks", ()))

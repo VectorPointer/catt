@@ -568,6 +568,17 @@ class TestPlayer(unittest.TestCase):
         self.wait_loaded(A, A, B)
         self.assertTrue(self.player._playing.full_screen)
 
+    def test_says_when_it_really_plays(self):
+        said = []
+        with mock.patch(
+            "catt.queue_player.echo_started",
+            lambda: said.append(self.cast.media_status.player_state),
+        ):
+            self.play(PlayQueue(entries(A, B)))
+            self.wait_loaded(A)
+            self.wait(lambda: said)
+        self.assertEqual(said, ["PLAYING"])
+
     def test_delaying_the_lyrics(self):
         FakePrepared.lyrics = SimpleNamespace(synced=True)
         self.play(PlayQueue(entries(A, B)), show_lyrics=True)

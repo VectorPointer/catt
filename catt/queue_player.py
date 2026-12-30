@@ -29,6 +29,7 @@ from .resume import END_MARGIN as FORGET_MARGIN
 from .resume import resume_key
 from .stream_info import StreamInfo
 from .util import echo_progress
+from .util import echo_started
 from .util import echo_thumbnail
 from .util import echo_warning
 from .util import human_time
@@ -732,6 +733,8 @@ class QueuePlayer:
         if outcome:
             return outcome
         self.loading = False
+        if swapped_at is None:
+            echo_started()
         if self._on_playing and swapped_at is None:
             self._on_playing(stream)
         lyrics_track = self._show_captions(prepared, content_id)

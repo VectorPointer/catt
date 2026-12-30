@@ -31,6 +31,12 @@ def echo_progress(fraction):
         click.echo("Progress: {:.0%}".format(fraction))
 
 
+def echo_started():
+    """The same, once the device really plays it."""
+    if os.environ.get("CATT_SHOW_PROGRESS"):
+        click.echo("Started.")
+
+
 def echo_status(status):
     if status.get("title"):
         click.echo("Title: {}".format(status["title"]))
