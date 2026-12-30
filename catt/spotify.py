@@ -6,12 +6,19 @@ Only their names: Spotify's audio is never used, the songs are looked for on You
 import json
 import re
 from collections import namedtuple
+from urllib.parse import urljoin
+from urllib.parse import urlparse
 
 import requests
 
 HOST = "open.spotify.com"
 # Of the links that the phone app may share: a page that leads to the real one.
 SHORT_HOSTS = ("spotify.link", "spotify.app.link")
+# Links may come from anybody who has the remote's, so nothing else is ever requested,
+# wherever a page leads: it could be a device of this network.
+HOSTS = (HOST, "play.spotify.com", "www.spotify.com", *SHORT_HOSTS)
+MAX_REDIRECTS = 5
+MAX_PAGE = 10_000_000
 _LINK = re.compile(
     r"https?://(?:open|play)\.spotify\.com/(?:intl-[\w-]+/)?(?:embed/)?(?:user/[^/?#]+/)?"
     r"(track|album|playlist|artist)/([0-9A-Za-z]{22})(?![0-9A-Za-z])"
@@ -35,16 +42,38 @@ class SpotifyError(Exception):
         self.reason = reason
 
 
-def _get(url):
-    try:
-        answer = requests.get(url, timeout=TIMEOUT)
-    except requests.RequestException:
-        raise SpotifyError("offline")
-    if answer.status_code == 404:
+def _check(url):
+    parts = urlparse(url)
+    if parts.scheme != "https" or parts.netloc.lower() not in HOSTS:
         raise SpotifyError("private")
-    if not answer.ok:
-        raise SpotifyError("offline")
-    return answer
+
+
+def _get(url):
+    """The text of a page or, if it leads to a song or a list, its link."""
+    for _ in range(MAX_REDIRECTS):
+        try:
+            _check(url)
+            with requests.get(
+                url, timeout=TIMEOUT, allow_redirects=False, stream=True
+            ) as answer:
+                if answer.is_redirect:
+                    url = urljoin(url, answer.headers["Location"])
+                    if _LINK.match(url):
+                        return url
+                    continue
+                if answer.status_code == 404:
+                    raise SpotifyError("private")
+                if not answer.ok:
+                    raise SpotifyError("offline")
+                page = b""
+                for chunk in answer.iter_content(100_000):
+                    page += chunk
+                    if len(page) > MAX_PAGE:
+                        raise SpotifyError("offline")
+                return page.decode(errors="replace")
+        except (requests.RequestException, ValueError):
+            raise SpotifyError("offline")
+    raise SpotifyError("offline")
 
 
 def is_link(url):
@@ -61,13 +90,12 @@ def _song(title, artist, milliseconds):
 def fetch_songs(url):
     """(songs, how many there are in the link: more than those if it is long)."""
     link = _LINK.match(url)
-    if not link and not re.match(r"https?://[^/]*spotify\.com/", url, re.I):
-        answer = _get(url)
-        link = _LINK.match(answer.url) or _LINK.search(answer.text)
+    if not link and (urlparse(url).hostname or "") in SHORT_HOSTS:
+        link = _LINK.search(_get(re.sub("^http:", "https:", url, flags=re.I)))
     if not link:
         raise SpotifyError("private")
     kind, identifier = link.groups()
-    page = _get("https://{}/embed/{}/{}".format(HOST, kind, identifier)).text
+    page = _get("https://{}/embed/{}/{}".format(HOST, kind, identifier))
     try:
         data = json.loads(_DATA.search(page)[1])["props"]["pageProps"]
         if data.get("status") == 404:
@@ -94,7 +122,7 @@ def fetch_songs(url):
     if kind == "playlist" and total >= MANY:
         try:
             count = _COUNT.search(
-                _get("https://{}/playlist/{}".format(HOST, identifier)).text
+                _get("https://{}/playlist/{}".format(HOST, identifier))
             )
             total = max(total, int(count[1]) if count else 0)
         except SpotifyError:

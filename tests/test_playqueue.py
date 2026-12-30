@@ -49,6 +49,13 @@ class TestLink(unittest.TestCase):
         self.assertEqual((link.video_id, link.video_url), (A, WATCH + A + "&t=9"))
 
 
+class TestHostileLink(unittest.TestCase):
+    def test_ids(self):
+        for query in ("v={}%0A", "v={}&list=PL1%26a=b", "v={}&list=PL%23__youtubedl"):
+            url = "https://www.youtube.com/watch?" + query.format("a" * 11)
+            self.assertIsNone(PlaylistLink.parse(url, single=True), url)
+
+
 class TestQueue(unittest.TestCase):
     def test_starts_at_the_video(self):
         link = PlaylistLink.parse(WATCH + B + "&list=PL1&t=9")

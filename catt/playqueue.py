@@ -21,6 +21,7 @@ from . import watched
 YOUTUBE_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com")
 MUSIC_HOST = "music.youtube.com"
 VIDEO_ID = re.compile(r"^[\w-]{11}$")
+PLAYLIST_ID = re.compile(r"[\w-]+", re.A)
 # YouTube's own limit is 5000: reading that many takes minutes.
 MAX_ENTRIES = 500
 # What a queue can grow to.
@@ -58,7 +59,9 @@ class PlaylistLink:
             video_id = query.get("v") if parsed.path == "/watch" else None
         else:
             return None
-        if video_id and not VIDEO_ID.match(video_id):
+        if video_id and not VIDEO_ID.fullmatch(video_id):
+            return None
+        if not PLAYLIST_ID.fullmatch(query.get("list", "x")):
             return None
         playlist_id, music = query.get("list"), host == MUSIC_HOST
         if not playlist_id and not ((music or single) and video_id):
