@@ -183,8 +183,12 @@ going to or from full screen in about half a minute.
 - `auto` (default): full screen, next to the cover and coloured as they are sung,
   for songs whose video is just a picture. Real videos are left alone.
 - `under`: like `auto`, and as subtitles of the songs with a video.
+- `video`: always the video, even if it is a still picture (`video-under`: with the
+  lyrics as subtitles).
 - `karaoke`: always full screen, instead of the video.
-- `off`: never.
+
+If the database doesn't have them with their times, the subtitles of the song are used,
+if its author wrote them in its own language.
 
 If there are no lyrics the video (or the cover) is shown as usual. The start of each
 line is exact; within the line, the words are coloured at an estimated pace unless
@@ -193,8 +197,7 @@ Lyrics are matched by length, and moved around the parts without music that
 SponsorBlock knows (`music_offtopic`), so they stay in time in music videos.
 Music videos have more scenes than the recording that the lyrics are timed for: catt
 compares the sound of both (it takes the recording from YouTube Music) and moves the
-lyrics to where each part is sung. Lyrics that nobody has timed are only shown,
-scrolling slowly, for songs without a video.
+lyrics to where each part is sung. Lyrics that nobody has timed scroll slowly.
 
 Drawing them takes some 10 seconds per song; in a playlist, it is done while the
 previous one plays.

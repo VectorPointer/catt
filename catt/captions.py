@@ -17,8 +17,11 @@ from . import instances
 from . import resume
 
 # auto: full screen for songs without a video. under: also as subtitles of the
-# others. karaoke: always full screen. off: never.
-MODES = ("auto", "under", "karaoke", "off")
+# others. video: never full screen. video-under: the same, and as subtitles.
+# karaoke: always full screen.
+MODES = ("auto", "under", "video", "video-under", "karaoke")
+UNDER = {"auto": "under", "video": "video-under"}
+OLD_MODES = {"off": "video"}
 DEFAULT_MODE = "auto"
 
 # Of the lyrics, by hand (seconds).
@@ -48,11 +51,23 @@ def get_mode():
         mode = _mode_path().read_text().strip()
     except OSError:
         return DEFAULT_MODE
+    mode = OLD_MODES.get(mode, mode)
     return mode if mode in MODES else DEFAULT_MODE
 
 
+def is_under(mode):
+    """Whether it shows the lyrics as subtitles."""
+    return mode in UNDER.values()
+
+
+def with_lyrics(mode, shown):
+    """The same mode, with the lyrics as subtitles or without them."""
+    plain = next((m for m, under in UNDER.items() if under == mode), mode)
+    return UNDER.get(plain, "under") if shown else plain
+
+
 def set_mode(mode):
-    _replace(_mode_path(), mode + "\n")
+    _replace(_mode_path(), OLD_MODES.get(mode, mode) + "\n")
 
 
 def _delays_path():
@@ -112,12 +127,18 @@ def track_name(name):
 
 
 def original_language(info):
-    """Of a YouTube video, among its dubs ("en"), or None if it isn't known."""
+    """Of a YouTube video ("en"), or None if it isn't known."""
     formats = info.get("formats") or ()
     for f in formats:
         if f.get("language") and (f.get("language_preference") or 0) > 0:
             return f["language"].split("-")[0]
     spoken = {f["language"].split("-")[0] for f in formats if f.get("language")}
+    if len(spoken) != 1:
+        spoken = {
+            lang[: -len("-orig")]
+            for lang in info.get("automatic_captions") or ()
+            if lang.endswith("-orig")
+        }
     return spoken.pop() if len(spoken) == 1 else None
 
 
@@ -131,8 +152,6 @@ def auto_tracks(info):
         if lang.endswith("-orig")
     }
     original = original_language(info)
-    if not original and len(spoken) == 1:
-        original = next(iter(spoken))
     written = {lang.split("-")[0] for lang in info.get("subtitles") or ()}
     result = []
     for lang in dict.fromkeys((original, *AUTO_LANGUAGES)):

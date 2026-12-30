@@ -13,6 +13,7 @@ from unittest import mock
 from catt import captions
 from catt import align
 from catt import lyrics
+from catt.queue_player import Prepared
 from catt.local_stream import LocalStream
 from catt.local_stream import make_plan
 from catt.local_stream import probe
@@ -199,6 +200,47 @@ class TestCaptions(unittest.TestCase):
         self.assertEqual(captions.get_mode(), "auto")
         captions.set_mode("karaoke")
         self.assertEqual(captions.get_mode(), "karaoke")
+        captions.set_mode("off")
+        self.assertEqual(captions.get_mode(), "video")
+
+    def test_lyrics_as_subtitles_keep_the_mode(self):
+        for mode, under in (("auto", "under"), ("video", "video-under")):
+            self.assertEqual(captions.with_lyrics(mode, True), under)
+            self.assertEqual(captions.with_lyrics(under, True), under)
+            self.assertEqual(captions.with_lyrics(under, False), mode)
+            self.assertTrue(captions.is_under(under))
+        self.assertEqual(captions.with_lyrics("karaoke", False), "karaoke")
+
+    def test_when_full_screen(self):
+        prepared = Prepared.__new__(Prepared)
+        for synced in (True, False):
+            prepared.lyrics = lyrics.Lyrics([(0, 1, "a", [])], synced)
+            for has_video, wanted in (
+                (True, {"karaoke"}),
+                (False, {"karaoke", "auto", "under"}),
+            ):
+                prepared.has_video = has_video
+                found = {m for m in captions.MODES if prepared.wants_full_screen(m)}
+                self.assertEqual(found, wanted)
+        prepared.lyrics = None
+        self.assertFalse(prepared.wants_full_screen("karaoke"))
+
+    def test_from_subtitles(self):
+        cues = [(0, 5, "[Music]"), (6, 9, "♪ one\n<i>two</i> ♪"), (8, 10, "three")]
+        cues += [
+            (10, 12, "a &amp; b"),
+            (10, 12, "(yeah) c"),
+            (20, 22, "d"),
+            (22, 23, "e"),
+        ]
+        found = lyrics.from_subtitles(cues)
+        self.assertTrue(found.synced)
+        self.assertEqual(
+            [line[:3] for line in found.lines],
+            [(6, 8, "one two"), (8, 10, "three"), (10, 12, "a & b (yeah) c")]
+            + [(12, 20, ""), (20, 22, "d"), (22, 23, "e")],
+        )
+        self.assertIsNone(lyrics.from_subtitles(cues[:3]))
 
     def test_the_device_does_not_choose_the_track(self):
         status = SimpleNamespace(content_id="u", current_subtitle_tracks=[1])

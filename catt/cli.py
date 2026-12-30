@@ -1243,7 +1243,9 @@ def resume(
 
 
 @cli.command(short_help="Choose how `cast --lyrics` shows the lyrics of songs.")
-@click.argument("mode", required=False, type=click.Choice(captions.MODES))
+@click.argument(
+    "mode", required=False, type=click.Choice([*captions.MODES, *captions.OLD_MODES])
+)
 @click.option(
     "--delay",
     metavar="SECONDS",
@@ -1254,10 +1256,11 @@ def lyrics(mode, delay):
     """Without MODE, print the current one. It applies at once to a song being cast.
 
     \b
-    auto     full screen for songs without a video, nothing for the others
-    under    like auto, and under the video for the others
-    karaoke  always full screen, instead of the video
-    off      never
+    auto         full screen for songs without a video, nothing for the others
+    under        like auto, and under the video for the others
+    video        always the video, even if it is a still picture
+    video-under  like video, and the lyrics under it
+    karaoke      always full screen, instead of the video
     """
     if mode:
         captions.set_mode(mode)

@@ -223,7 +223,7 @@ details.card .chips { margin-top: 10px; }
 const TEXTS = {
   en: {
     position: "Position", previous: "Previous", next: "Next", play: "Play", pause: "Pause", volume: "Volume",
-    lyrics: "Lyrics", mode_auto: "Video", mixing: t => "Mixing into “" + t + "”… Press again to jump now.", getting: t => "Getting “" + t + "” ready… Press again to jump now.", subtitles: "Subtitles", none: "Off", mode_karaoke: "Karaoke",
+    lyrics: "Lyrics", mode_auto: "Auto", mode_video: "Video", mixing: t => "Mixing into “" + t + "”… Press again to jump now.", getting: t => "Getting “" + t + "” ready… Press again to jump now.", subtitles: "Subtitles", none: "Off", mode_karaoke: "Karaoke",
     queue: "Up next", add: "Add", cancel: "Close", search: "Search", shuffle: "Shuffle", clear: "Clear",
     sure: "Clear?", nothing_next: "Nothing else in the queue. Add something from the other tab.",
     count: n => n === 1 ? "1 video" : n + " videos", earlier: n => "Played (" + n + ")",
@@ -242,7 +242,7 @@ const TEXTS = {
     delay: "Timing", sooner: "Sooner", later: "Later",
     lyrics_none: "No lyrics found for this song. The mode is kept for the others.",
     lyrics_searching: "Looking for the lyrics…", lyrics_failed: "The lyrics database didn't answer for this song.", lyrics_not_song: "This one is not a song.",
-    lyrics_plain: "Nobody has timed the lyrics of this song: no karaoke or subtitles.",
+    lyrics_plain: "Nobody has timed the lyrics of this song: they just scroll.",
     off_title: "Nothing is being cast", off_text: "Cast something from the computer, on the same Wi-Fi. This page connects by itself.",
     key_title: "This link is not valid", key_text: "Scan the code that the computer shows again.", connecting: "Connecting…",
     e_unavailable: "Not available on YouTube", e_not_youtube: "Only links of YouTube and Spotify can be added",
@@ -253,7 +253,7 @@ const TEXTS = {
   },
   es: {
     position: "Posición", previous: "Anterior", next: "Siguiente", play: "Reproducir", pause: "Pausar", volume: "Volumen",
-    lyrics: "Letra", mode_auto: "Vídeo", mixing: t => "Mezclando con «" + t + "»… Pulsa otra vez para saltar ya.", getting: t => "Preparando «" + t + "»… Pulsa otra vez para saltar ya.", subtitles: "Subtítulos", none: "No", mode_karaoke: "Karaoke",
+    lyrics: "Letra", mode_auto: "Auto", mode_video: "Vídeo", mixing: t => "Mezclando con «" + t + "»… Pulsa otra vez para saltar ya.", getting: t => "Preparando «" + t + "»… Pulsa otra vez para saltar ya.", subtitles: "Subtítulos", none: "No", mode_karaoke: "Karaoke",
     queue: "A continuación", add: "Añadir", cancel: "Cerrar", search: "Buscar", shuffle: "Mezclar", clear: "Vaciar",
     sure: "¿Vaciar?", nothing_next: "No hay nada más en la cola. Añade algo desde la otra pestaña.",
     count: n => n === 1 ? "1 vídeo" : n + " vídeos", earlier: n => "Anteriores (" + n + ")",
@@ -272,7 +272,7 @@ const TEXTS = {
     delay: "Ajuste", sooner: "Antes", later: "Después",
     lyrics_none: "No se ha encontrado letra para esta canción. El modo se mantiene para las demás.",
     lyrics_searching: "Buscando la letra…", lyrics_failed: "La base de datos de letras no ha respondido para esta canción.", lyrics_not_song: "Esto no es una canción.",
-    lyrics_plain: "Nadie ha puesto tiempos a la letra de esta canción: sin karaoke ni subtítulos.",
+    lyrics_plain: "Nadie ha puesto tiempos a la letra de esta canción: solo se desplaza.",
     off_title: "No se está emitiendo nada", off_text: "Emite algo desde el PC, en el mismo wifi. Esta página se conecta sola.",
     key_title: "Este enlace no vale", key_text: "Vuelve a escanear el código que muestra el PC.", connecting: "Conectando…",
     e_unavailable: "No está disponible en YouTube", e_not_youtube: "Solo se pueden añadir enlaces de YouTube y Spotify",
@@ -449,15 +449,14 @@ function draw() {
   $("previous").disabled = !queue.length || queue[0].key === current;
   if (state.volume !== null && performance.now() > held.volume) setRange($("volume"), Math.round(state.volume * 100));
   for (const b of $("lyrics").querySelectorAll("button")) {
-    // "under": the video, with the lyrics as subtitles.
-    const on = b.dataset.mode === (state.lyrics === "under" ? "auto" : state.lyrics);
+    const on = b.dataset.mode === (UNDER[state.lyrics] || state.lyrics);
     b.classList.toggle("on", on);
     b.setAttribute("aria-pressed", on);
   }
   // What this song can't have. The mode is kept for the others.
   const found = state.lyrics_found, none = found === null && !state.loading ? "not_song" : found;
   for (const b of $("lyrics").querySelectorAll("button")) {
-    b.disabled = ["none", "failed", "not_song", "plain"].includes(none) && b.dataset.mode === "karaoke";
+    b.disabled = ["none", "failed", "not_song"].includes(none) && b.dataset.mode === "karaoke";
   }
   drawSubtitles();
   $("delay").hidden = found !== "synced" || (state.lyrics !== "karaoke" && !state.subtitles.some(t => t.lyrics));
@@ -527,6 +526,8 @@ $("volume").oninput = () => {
   }, Math.max(0, 250 - (performance.now() - volumeSent)));
 };
 // How much later the lyrics are shown: it takes a few seconds to be seen.
+// The modes with the lyrics as subtitles, and what they are without them.
+const UNDER = {"under": "auto", "video-under": "video"};
 let delay = 0;
 function changeDelay(seconds) {
   delay += seconds;
@@ -537,10 +538,16 @@ function changeDelay(seconds) {
 $("sooner").onclick = () => changeDelay(-0.25);
 $("later").onclick = () => changeDelay(0.25);
 // auto: the video, or the lyrics if it is just a picture.
-for (const mode of ["auto", "karaoke"]) {
+for (const mode of ["auto", "video", "karaoke"]) {
   const b = make("button", "chip", T["mode_" + mode]);
   b.dataset.mode = mode;
-  b.onclick = () => { state.lyrics = mode; draw(); act("lyrics", {mode}); };
+  b.onclick = () => {
+    // The lyrics stay as subtitles.
+    const under = UNDER[state.lyrics] && Object.keys(UNDER).find(m => UNDER[m] === mode);
+    state.lyrics = under || mode;
+    draw();
+    act("lyrics", {mode: state.lyrics});
+  };
   $("lyrics").append(b);
 }
 

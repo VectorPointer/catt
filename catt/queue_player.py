@@ -176,25 +176,50 @@ class Prepared(threading.Thread):
         # It takes a while: its video can be played meanwhile.
         self.drawing = not self._cancelled
         try:
-            self.lyrics = lyrics.find(info, self.stream.duration, cuts)
+            try:
+                self.lyrics = lyrics.find(info, self.stream.duration, cuts)
+            except Exception:
+                # They are an extra: the video must play anyway. A database that is
+                # down or answers something unexpected is not worth a failure.
+                self.lyrics_failed = True
+            if not (self.lyrics and self.lyrics.synced):
+                self.lyrics = self._subtitles_as_lyrics() or self.lyrics
             if self.lyrics:
                 self.has_video = lyrics.has_video(info)
         except Exception:
-            # They are an extra: the video must play anyway. A database that is
-            # down or answers something unexpected is not worth a failure.
             self.lyrics = None
             self.lyrics_failed = True
         finally:
             self.drawing = False
 
+    def _subtitles_as_lyrics(self):
+        """The proper subtitles in the language of the song: not a translation, nor
+        what YouTube understood."""
+        tracks = (self.stream.media_info or {}).get("tracks", ())
+        original = self.stream.original_language
+        for track in tracks:
+            if track["trackContentType"] == "text/vtt" and (
+                track["language"].split("-")[0] == original
+                or (not original and len(tracks) == 1)
+            ):
+                try:
+                    resp = requests.get(track["trackContentId"], timeout=10)
+                    resp.raise_for_status()
+                except requests.RequestException:
+                    return None
+                resp.encoding = "utf-8"
+                return lyrics.from_subtitles(
+                    parse_subtitles(resp.text), self.stream.info
+                )
+        return None
+
     def wants_full_screen(self, mode):
         """Whether the lyrics replace the video in this mode."""
         if not self.lyrics:
             return False
-        if self.has_video:
-            # Without times it isn't a karaoke: the video is better.
-            return mode == "karaoke" and self.lyrics.synced
-        return mode != "off"
+        if mode == "karaoke":
+            return True
+        return not self.has_video and captions.with_lyrics(mode, False) == "auto"
 
     def _start_stream(self, formats):
         stream = self.stream
@@ -420,10 +445,10 @@ class QueuePlayer:
     def show_subtitle(self, track_id):
         """Show one, or None. The lyrics stay for the next songs."""
         if track_id is not None and track_id == self.subtitles[2]:
-            captions.set_mode("under")
+            captions.set_mode(captions.with_lyrics(captions.get_mode(), True))
             return True
-        if captions.get_mode() == "under":
-            captions.set_mode("auto")
+        if captions.is_under(captions.get_mode()):
+            captions.set_mode(captions.with_lyrics(captions.get_mode(), False))
             # Until it is applied: it would hide the new ones along with the lyrics.
             time.sleep(MODE_WAIT)
         return self._captions.choose(track_id)
@@ -709,8 +734,10 @@ class QueuePlayer:
             self._on_playing(stream)
         lyrics_track = self._show_captions(prepared, content_id)
         if loaded:
-            self._captions.settle(lyrics_track if self._mode == "under" else None)
-        elif self._mode == "under":
+            self._captions.settle(
+                lyrics_track if captions.is_under(self._mode) else None
+            )
+        elif captions.is_under(self._mode):
             # The subtitles chosen for the previous video are kept.
             self._captions.show_lyrics(True)
         self._skipper = (
@@ -1164,7 +1191,7 @@ class QueuePlayer:
             entry = self.queue.current
             self._swap = self._prepare(lambda: entry, prepared)
         elif not prepared.full_screen:
-            self._captions.show_lyrics(mode == "under")
+            self._captions.show_lyrics(captions.is_under(mode))
 
     def _check_delay(self, prepared):
         """Apply a change of the delay of the lyrics while a video plays."""
@@ -1241,7 +1268,7 @@ class QueuePlayer:
                 prepared.adopt_lyrics(swap)
                 self.cst.forget_lyrics(prepared)
                 self._show_captions(prepared, self._url(prepared))
-                self._captions.show_lyrics(self._mode == "under")
+                self._captions.show_lyrics(captions.is_under(self._mode))
             # Or it could not be drawn after all.
             self._drop_swap()
             return False

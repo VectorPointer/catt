@@ -9,6 +9,7 @@ are shown in one of two ways:
 """
 
 import colorsys
+import html
 import math
 import os
 import re
@@ -33,6 +34,8 @@ MAX_WAIT = 5
 MAX_DURATION_DIFF = 3
 # Between the times of two lyrics (seconds) for them to agree.
 SAME_TIMES = 0.4
+# Fewer subtitles than this are not the lyrics of a song.
+MIN_LINES = 5
 # Longer than this it is a full album, a concert or a mix.
 MAX_SONG = 15 * 60
 
@@ -283,6 +286,31 @@ def _move(lines, cuts):
         return time
 
     return [(at(start), at(end), text, words) for start, end, text, words in lines]
+
+
+def from_subtitles(cues, info=None):
+    """The lyrics that the subtitles of a song are, or None. `cues`: [(start, end,
+    text)]."""
+    lines = []
+    for start, end, text in cues:
+        text = html.unescape(re.sub(r"<[^>]*>", "", text))
+        # "[Music]", "(applause)", "♪ sung ♪"
+        text = re.sub(r"\[[^\]]*\]|^\s*\([^)]*\)\s*$|[♪♫]", " ", text)
+        text = " ".join(text.split())
+        if lines and text and start <= lines[-1][0]:
+            # Two voices.
+            text = "{} {}".format(lines.pop()[2], text).strip()
+        elif lines and start < lines[-1][1]:
+            lines[-1] = (lines[-1][0], start, *lines[-1][2:])
+        if text and end > start:
+            if lines and start - lines[-1][1] > MIN_PAUSE:
+                lines.append((lines[-1][1], start, "", []))
+            lines.append((start, end, text, []))
+    lines = [line for line in lines if line[1] > line[0]]
+    if len(lines) < MIN_LINES:
+        return None
+    title, artist = next(iter(queries(info or {})), ("", ""))
+    return Lyrics(lines, True, title, artist)
 
 
 def is_song(info):
