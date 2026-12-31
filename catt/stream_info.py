@@ -1,4 +1,5 @@
 import random
+import sys
 from pathlib import Path
 
 import yt_dlp
@@ -47,6 +48,30 @@ DEFAULT_YTDL_OPTS = {"quiet": True, "no_warnings": True}
 SUBTITLE_PRIORITY = {"vtt": 30, "ttml": 20, "srt": 10}
 
 
+class _Log:
+    """Shows only the errors of yt-dlp, but remembers what it warned of."""
+
+    def __init__(self):
+        self.warned = []
+
+    def debug(self, message):
+        pass
+
+    def warning(self, message):
+        self.warned.append(message)
+
+    def error(self, message):
+        print(message, file=sys.stderr)
+
+
+def _is_playable(info):
+    """Whether there is anything but thumbnails, if its formats are known."""
+    formats = info.get("formats")
+    return formats is None or any(
+        f.get("vcodec") != "none" or f.get("acodec") != "none" for f in formats
+    )
+
+
 class StreamInfo:
     def __init__(
         self,
@@ -66,8 +91,11 @@ class StreamInfo:
         self._is_ultra = False
 
         if "://" in video_url:
+            self._log = _Log()
             self._ydl = yt_dlp.YoutubeDL(
-                dict(ytdl_options) if ytdl_options else DEFAULT_YTDL_OPTS
+                dict(ytdl_options)
+                if ytdl_options
+                else {**DEFAULT_YTDL_OPTS, "logger": self._log}
             )
             self._preinfo = self._get_stream_preinfo(video_url)
             # Some playlist urls needs to be re-processed (such as youtube channel urls).
@@ -293,7 +321,11 @@ class StreamInfo:
 
     def _get_stream_preinfo(self, video_url):
         try:
-            return self._ydl.extract_info(video_url, process=False)
+            info = self._ydl.extract_info(video_url, process=False)
+            if not _is_playable(info):
+                # YouTube does this now and then: asking again is usually enough.
+                self._log.warned.clear()
+                info = self._ydl.extract_info(video_url, process=False)
         except yt_dlp.utils.DownloadError:
             # We sometimes get CI failures when testing with YouTube videos,
             # as YouTube throttles our connections intermittently. We evaluated
@@ -306,6 +338,12 @@ class StreamInfo:
                 raise
             else:
                 raise ExtractionError("Remote resource not found")
+        if not _is_playable(info):
+            raise ExtractionError(
+                "The site gave no playable video: "
+                + (" ".join(self._log.warned)[:300] or "it didn't say why")
+            )
+        return info
 
     def _get_stream_info(self, preinfo):
         try:
