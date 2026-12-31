@@ -56,6 +56,9 @@ RELOAD_TIMEOUT = 20
 AHEAD = 24
 # The same, while something is about to change: what it has can't be changed.
 AHEAD_OF_CHANGE = 18
+# Of longer videos (in seconds) it is given all, to seek without loading: they are
+# not likely to change.
+LONG_VIDEO = 20 * 60
 # To mix the next one before the end: how much of the stream the device already has,
 # measured (it can be told that the rest is different), and what it takes, at least, to
 # prepare the mix and for the device to know of it.
@@ -84,6 +87,10 @@ SILENCE = 0.02
 MAX_CROSSFADE = 12
 # How much of the silence at the ends of a song may be left out.
 MAX_SILENCE = 12
+# Where a sponsor is left out: how long both sides are mixed, and how long before it the
+# device can be left without knowing what follows (or else it is skipped once it plays).
+CUT_FADE = 0.4
+CUT_AFTER = 12
 
 
 def read_playlist(folder, name="index.m3u8"):
@@ -245,6 +252,8 @@ class _Clip:
     aligned to their AAC frames.
     """
 
+    SIZE = MIX_SIZE
+
     def __init__(self, folder, name):
         self._folder = folder
         self._name = name
@@ -270,7 +279,7 @@ class _Clip:
         scale = (
             "setpts=PTS-STARTPTS,fps={fps},scale={w}:{h}:force_original_aspect_ratio="
             "decrease,pad={w}:{h}:-1:-1,setsar=1,format=yuv420p,settb=1/{fps}"
-        ).format(fps=MIX_FPS, w=MIX_SIZE[0], h=MIX_SIZE[1])
+        ).format(fps=MIX_FPS, w=self.SIZE[0], h=self.SIZE[1])
         graph = (
             "[0:v]{scale},tpad=stop_mode=clone:stop_duration=10,"
             "trim=duration={until:.4f},fps={fps},settb=1/{fps}[a];"
@@ -383,6 +392,26 @@ class Transition(_Clip):
                 ],
             )
         return result
+
+
+class Cut(Transition):
+    """From where a segment of a video starts to where it ends, without it."""
+
+    SIZE = (1920, 1080)
+
+    def __init__(self, track, seg, folder, name):
+        old, new = copy.copy(track), copy.copy(track)
+        old.end, new.start = seg.start, seg.end
+        old.mix = new.mix = CUT_FADE
+        self.first = old.tail = cut_index(track, seg)
+        old.segments = old.segments[: _at(old.segments, old.end) + 2]
+        old.rate = _first_pts(old.segments[old.tail][2])[2]
+        super().__init__(old, new, folder, name)
+
+
+def cut_index(track, seg):
+    """The first segment of the stream that changes to leave out one of a video."""
+    return max(1, _at(track.segments, seg.start - CUT_FADE))
 
 
 class Bridge(_Clip):
@@ -550,6 +579,34 @@ class _Part:
         self.replaces = replaces
         # The rest of it is not in the stream any more.
         self.cut = False
+        # What was left out: [(segment, when, the moment of position 0 from then on)].
+        self.cuts = []
+
+    def position(self, moment):
+        origin = self.origin
+        for _, since, following in self.cuts:
+            if moment >= since:
+                origin = following
+        return max(0, moment - origin)
+
+    def moment(self, position):
+        """When a position plays, or None if it was left out."""
+        origin = self.origin
+        for seg, _, following in self.cuts:
+            if position < seg.start:
+                break
+            if position < seg.end:
+                return None
+            origin = following
+        return position + origin
+
+    def delay(self, seconds):
+        """Something before it has changed."""
+        self.start += seconds
+        self.origin += seconds
+        self.cuts = [(seg, t + seconds, o + seconds) for seg, t, o in self.cuts]
+        if self.end is not None:
+            self.end += seconds
 
 
 class _Listener:
@@ -597,6 +654,8 @@ class JoinedCast:
         self._items = []
         self._plan = []
         self._published = 0.0
+        # Not to be told yet: something is being left out there.
+        self._held = []
         # Nothing else will be added; and the device knows.
         self._closing = self._ended = False
         self._joining = None
@@ -677,7 +736,7 @@ class JoinedCast:
                 content_id=part.url,
                 player_state=state,
                 idle_reason=reason,
-                adjusted_current_time=max(0, now - part.origin),
+                adjusted_current_time=part.position(now),
                 duration=part.prepared.stream.duration or part.track.length,
                 current_subtitle_tracks=getattr(status, "current_subtitle_tracks", []),
             )
@@ -801,8 +860,9 @@ class JoinedCast:
             # It starts in the part that is held back.
             track.tail, track.mix = len(track.segments), 0
         track.add_to(self._plan, 0, track.tail)
+        self._leave_out(self._parts[0], position)
         self._write_main()
-        self._publish(position + AHEAD)
+        self._publish(position + self._ahead)
         self._cst.play_media_url(
             self._url,
             current_time=position,
@@ -817,9 +877,8 @@ class JoinedCast:
             },
         )
 
-    def _reload(self, part, target):
+    def _reload(self, part, position):
         """Seek by loading the video again."""
-        position = max(0, target - part.origin)
         self._load(part.prepared, position, True, self._load_options)
         if self._url:
             self._reloading = position, time.monotonic() + RELOAD_TIMEOUT
@@ -837,11 +896,19 @@ class JoinedCast:
                 return
             part = self._parts[self._current]
             end = part.end if part.end is not None else self._planned
-            target = max(part.start, min(position + part.origin, end - 1))
+            target = part.moment(position)
+            if target is None:
+                # They want to see it.
+                for seg, _, _ in part.cuts:
+                    if seg.start <= position < seg.end:
+                        seg.skipped = True
+                self._reload(part, position)
+                return
+            target = max(part.start, min(target, end - 1))
             if self._reaches(target):
                 self._seek(target)
                 return
-            self._reload(part, target)
+            self._reload(part, max(part.position(part.start), position))
 
     def _seek(self, target):
         since = time.monotonic()
@@ -886,7 +953,8 @@ class JoinedCast:
                         self._target = None
                         return
                     continue
-                self._reload(self._parts[self._current], moment)
+                part = self._parts[self._current]
+                self._reload(part, part.position(moment))
                 return
 
     # --- the playlist ---
@@ -974,10 +1042,18 @@ class JoinedCast:
     def _planned(self):
         return self._published + sum(item.duration for item in self._plan)
 
+    @property
+    def _ahead(self):
+        if self._parts[self._current].track.length > LONG_VIDEO:
+            return math.inf
+        return AHEAD_OF_CHANGE if self.expects_change else AHEAD
+
     def _publish(self, until):
         """Tell the device of what is planned until some moment."""
         news = False
         while self._plan and self._published < until:
+            if self._plan[0] in self._held:
+                break
             item = self._plan.pop(0)
             self._items.append(item)
             self._published += item.duration
@@ -997,8 +1073,7 @@ class JoinedCast:
                     continue
                 status = self._cst.media_status
                 if status.content_id == self._url and status.player_state in BUSY:
-                    ahead = AHEAD_OF_CHANGE if self.expects_change else AHEAD
-                    self._publish(self._time(status) + ahead)
+                    self._publish(self._time(status) + self._ahead)
 
     def _start(self, work, *args):
         threading.Thread(target=work, args=(self._url, *args), daemon=True).start()
@@ -1099,6 +1174,84 @@ class JoinedCast:
         self._parts[-1].end = start
         self._parts.append(_Part(track, start, origin))
         track.add_to(self._plan, first, track.tail, new=True)
+        self._leave_out(self._parts[-1])
+
+    # --- without sponsors ---
+
+    def _planned_index(self, track, segment):
+        """Where a segment of a track is in the plan, or None."""
+        name = os.path.basename(track.segments[segment][2])
+        url = track.prepared.hq.url.rpartition("/")[0] + "/" + name
+        return next((i for i, x in enumerate(self._plan) if x.url == url), None)
+
+    def _leave_out(self, part, position=None):
+        """Take what is to be skipped out of what is planned (in the background),
+        from a position on. What can't be is skipped by the player."""
+        track, wanted = part.track, []
+        for seg in part.prepared.segments:
+            if seg.action != "auto" or seg.skipped:
+                continue
+            if seg.start <= track.start or seg.end >= track.end:
+                continue
+            if position is not None and seg.start < position + CUT_AFTER:
+                continue
+            index = self._planned_index(track, cut_index(track, seg))
+            if index is not None:
+                wanted.append((seg, self._plan[index]))
+        if wanted:
+            self._held += [item for _, item in wanted]
+            self._start(self._cut, part, wanted)
+
+    def _cut(self, url, part, wanted):
+        for seg, item in wanted:
+            try:
+                clip = Cut(part.track, seg, self._folder, self._new_name("cut"))
+            except (FormatError, OSError, TypeError):
+                clip = None
+            while True:
+                with self._lock:
+                    if self._url != url:
+                        return
+                    # These have taken note of the plan.
+                    if not (self._joining or self._replacing or self._hurrying):
+                        self._held.remove(item)
+                        if clip and not seg.skipped:
+                            self._apply_cut(part, seg, clip)
+                        break
+                time.sleep(0.1)
+
+    def _apply_cut(self, part, seg, clip):
+        first = self._planned_index(part.track, clip.first)
+        resume = self._planned_index(part.track, clip.resume)
+        if part not in self._parts or first is None or resume is None:
+            return
+        planned, rest = self._planned, self._plan[resume:]
+        self._plan = self._plan[:first]
+        begins = self._planned
+        self._add_clip(
+            clip,
+            (part.prepared, part.track.segments[clip.first][0]),
+            (part.prepared, clip.origin),
+            clip.switch,
+        )
+        rest[0].new = True
+        self._plan += rest
+        part.cuts.append((seg, begins + clip.switch, begins - clip.origin))
+        change = self._planned - planned
+        if part.end is not None:
+            part.end += change
+        for other in self._parts[self._parts.index(part) + 1 :]:
+            other.delay(change)
+
+    @property
+    def left_out(self):
+        """The last segment that the current video has gone on without, or None."""
+        with self._lock:
+            if not self._url or self._reloading:
+                return None
+            now = self._time(self._cst.media_status)
+            cuts = self._parts[self._current].cuts
+            return next((seg for seg, t, _ in reversed(cuts) if now >= t), None)
 
     @property
     def can_change(self):
@@ -1247,6 +1400,7 @@ class JoinedCast:
             track.tail = max(track.tail, bridge.resume)
             part.end = begins
             self._parts.append(_Part(track, begins, begins - position, replaces=True))
+            self._leave_out(self._parts[-1])
 
     def reached(self, prepared):
         """Whether the device is already playing what replaces the current video."""

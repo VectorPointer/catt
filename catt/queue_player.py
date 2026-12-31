@@ -19,6 +19,7 @@ from .hq_stream import FULL_REMUX_WAIT
 from .hq_stream import HLS_CONTENT_TYPE
 from .hq_stream import HLS_MEDIA_INFO
 from .hq_stream import HQStream
+from .joined import LONG_VIDEO
 from .joined import JoinedCast
 from .joined import parse_subtitles
 from .mpris import MprisBridge
@@ -53,8 +54,7 @@ LONGEST_SLEEP = 12 * 60 * 60
 # not their fault (no network, YouTube changed something...).
 MAX_FAILURES = 4
 # Prepare the next video as soon as the current one plays, unless it is long:
-# streams are kept in /tmp, usually in RAM.
-LONG_VIDEO = 20 * 60
+# (LONG_VIDEO) streams are kept in /tmp, usually in RAM.
 PRELOAD_LONG_BEFORE = 90
 # Add the next video to the stream this long before the current one ends (mixing them
 # takes a few seconds), or end the stream if it is not ready by then.
@@ -71,6 +71,8 @@ SWAP_FIRST = 45
 UNFINISHED = 10
 # Without news from the device this long after the end, take it as ended.
 OVERDUE = 15
+# After skipping a segment, "previous" shows it for this long.
+SHOW_SKIPPED = 15
 
 
 def _tidy_auto(srt):
@@ -715,7 +717,7 @@ class QueuePlayer:
         loaded = self.cst.load(
             prepared,
             position,
-            join=self._can_join(prepared),
+            join=self._can_join(prepared, alone=True),
             title=stream.video_title,
             content_type=HLS_CONTENT_TYPE if hq else stream.guessed_content_type,
             thumb=stream.video_thumbnail,
@@ -882,6 +884,9 @@ class QueuePlayer:
         paused, paused_since = False, None
         outage = Outage(self.cst)
         outcome = None
+        # The last segment that was skipped, and when.
+        skipped, skipped_at = None, float("-inf")
+        left_out = self.cst.left_out
         try:
             while True:
                 self._wake.wait(POLL_INTERVAL)
@@ -951,8 +956,18 @@ class QueuePlayer:
                     paused = False
                 elif not paused:
                     paused, paused_since = True, clock()
+                before, left_out = left_out, self.cst.left_out
+                # Not if they come from further on.
+                if left_out not in (before, None) and position < left_out.end + 5:
+                    skipped, skipped_at = left_out, now
+                    self._say_skipped(skipped)
                 command, self._command = self._command, None
-                if command == "previous" and (
+                if command == "previous" and now - skipped_at < SHOW_SKIPPED:
+                    skipped.skipped = True
+                    skipped_at = float("-inf")
+                    self._seek(skipped.start)
+                    position, seeked_at = skipped.start, now
+                elif command == "previous" and (
                     position > RESTART_AFTER + self._intro_end(prepared)
                     or not self.queue.has_previous
                 ):
@@ -983,6 +998,7 @@ class QueuePlayer:
                         if seg:
                             self._seek(seg.end)
                             position, seeked_at = seg.end, now
+                            skipped, skipped_at = seg, now
                 last_check = now
                 if now - last_save >= SAVE_INTERVAL:
                     self._save_queue()
@@ -1229,13 +1245,15 @@ class QueuePlayer:
         if swap:
             swap.stop()
 
-    def _can_join(self, prepared):
-        """Whether another video can go after this one in the same stream."""
+    def _can_join(self, prepared, alone=False):
+        """Whether another video can go after this one in the same stream. If it is
+        `alone` there, to begin with, a long one can too: to leave sponsors out."""
+        sponsored = any(seg.action == "auto" for seg in prepared.segments)
         return (
             bool(prepared.hq)
             and prepared.complete
             and prepared.hq.succeeded
-            and (prepared.stream.duration or 0) <= LONG_VIDEO
+            and ((prepared.stream.duration or 0) <= LONG_VIDEO or (alone and sponsored))
         )
 
     def _join_next(self):
@@ -1294,16 +1312,21 @@ class QueuePlayer:
         first = prepared.segments[0] if prepared.segments else None
         return first.end if first and first.skipped and first.start < 1 else 0
 
+    @staticmethod
+    def _say_skipped(seg):
+        span = "{} -> {}".format(human_time(int(seg.start)), human_time(int(seg.end)))
+        click.echo("Skipped {} ({}).".format(seg.name, span))
+
     def _check_segments(self, position):
         """The segment to skip now, if any."""
         result = self._skipper.update(position)
         if not result:
             return None
         what, seg = result
-        span = "{} -> {}".format(human_time(int(seg.start)), human_time(int(seg.end)))
         if what == "skip":
-            click.echo("Skipped {} ({}).".format(seg.name, span))
+            self._say_skipped(seg)
             return seg
+        span = "{} -> {}".format(human_time(int(seg.start)), human_time(int(seg.end)))
         click.echo("Segment: {} ({}), press next to skip.".format(seg.name, span))
         return None
 

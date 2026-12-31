@@ -28,6 +28,9 @@ from tests.test_playqueue import FakePrepared
 from tests.test_playqueue import entries
 
 
+SPONSORS = [(20.3, 33.1, "sponsor", "auto")]
+
+
 class Device:
     """Plays what it is told. The tests move its clock."""
 
@@ -325,6 +328,15 @@ class TestJoined(Base):
         self.device.url = "http://other/"
         self.assertEqual(self.cast.media_status.content_id, "http://other/")
 
+    def test_a_long_video(self):
+        """The device has it all."""
+        with mock.patch("catt.joined.LONG_VIDEO", 50):
+            self.cast.load(self.a, 0, join=True)
+            self.assertEqual(self.read().count("EXTINF"), 10)
+            self.cast.seek(45)
+            self.wait(lambda: self.device.seeks == [45])
+        self.assertEqual(len(self.device.loaded), 1)
+
     def test_a_seek_without_answer(self):
         """The queue doesn't wait for it, nor fails: the video is loaded again."""
         answer = threading.Event()
@@ -485,12 +497,20 @@ class TestQueue(Base):
             patch.start()
             self.addCleanup(patch.stop)
         self.store = store
+        over = [None]
         player = queue_player.QueuePlayer(
-            self.device, None, PlayQueue(entries(A, B, C)), lambda: None, 1,
+            self.device, None, PlayQueue(entries(A, B, C)), lambda: over[0], 0,
             on_playing=lambda s: titles.append(s.video_id),
         )  # fmt: skip
         thread = threading.Thread(target=player.run, daemon=True)
         thread.start()
+
+        def end():
+            # Or it would go on during the next tests.
+            over[0] = -1
+            thread.join(5)
+
+        self.addCleanup(end)
         return player, thread, titles
 
     def test_next(self):
@@ -541,6 +561,38 @@ class TestQueue(Base):
         self.device.state, self.device.reason = "IDLE", "CANCELLED"
         thread.join(5)
         self.assertFalse(thread.is_alive())
+
+    def test_previous_shows_what_was_skipped(self):
+        def cut(track, seg, folder, name):
+            """12 seconds instead of those from 15 to 55."""
+            return SimpleNamespace(
+                segments=[(10, name + ".ts")], pts=1.4, switch=5, origin=45,
+                first=3, resume=11,
+            )  # fmt: skip
+
+        seg = [(20, 50, "sponsor", "auto")]
+        with (
+            mock.patch.object(FakePrepared, "segments_of", {A: seg}),
+            mock.patch("catt.joined.Cut", cut),
+        ):
+            player, thread, titles = self.player(12)
+            self.wait(lambda: titles == [A] and player.cst._parts[0].cuts)
+            self.device.now = 21
+            self.wait(lambda: player.cst.left_out)
+            self.assertEqual(player.cst.media_status.adjusted_current_time, 51)
+            time.sleep(0.1)
+            self.assertEqual((len(self.device.loaded), self.device.seeks), (1, []))
+            player.request("previous")
+            self.wait(lambda: len(self.device.loaded) == 2)
+            self.assertEqual(self.device.loaded[1][1], 20)
+            # It is not skipped again, but offered.
+            self.device.now = 22
+            time.sleep(1.2)
+            self.wait(lambda: player._skipper.active)
+            self.assertEqual(len(self.device.loaded), 2)
+            self.device.state, self.device.reason = "IDLE", "CANCELLED"
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
 
     def test_choosing_another(self):
         ready = threading.Event()
@@ -789,6 +841,45 @@ class TestMix(Base):
             old.segments[3][0] + total, new.segments[bridge.resume][0], delta=0.05
         )
         self.assert_continuous(old, 3, bridge, new)
+
+    def test_without_a_sponsor(self):
+        song = self.song("a", 440, "640x360", 24, "0")
+        song.stream = SimpleNamespace(duration=60, local_ip="127.0.0.1")
+        song.is_song = song.stopped = False
+        song.segments = [Segment(*x) for x in SPONSORS]
+        track = Track(song)
+        clip = joined.Cut(track, song.segments[0], self.folder, "cut")
+        # Up to where it starts, and from where it ends.
+        self.assertAlmostEqual(
+            track.segments[clip.first][0] + clip.switch, 20.3 - 0.2, delta=0.05
+        )
+        self.assertAlmostEqual(clip.switch + clip.origin, 33.1 + 0.2, delta=0.05)
+        self.assert_continuous(track, clip.first, clip, track)
+
+        cast = JoinedCast(self.device)
+        self.addCleanup(cast.close)
+        cast.load(song, 0, join=True)
+        self.wait(lambda: not cast._held)
+        self.assertAlmostEqual(cast._planned, 60 - 12.8 - 0.4, delta=0.1)
+        self.assertIsNone(cast.left_out)
+        self.device.now = 20
+        self.assertAlmostEqual(cast.media_status.adjusted_current_time, 20)
+        self.device.now = 21
+        now = cast.media_status.adjusted_current_time
+        self.assertAlmostEqual(now, 21 + 12.8 + 0.4, delta=0.1)
+        self.assertIs(cast.left_out, song.segments[0])
+        self.assertEqual(len(self.device.loaded), 1)
+        # Seeks take it into account; and it is there if they ask for it.
+        self.wait(lambda: cast._published > 40)
+        cast.seek(34)
+        self.wait(lambda: self.device.seeks)
+        self.assertAlmostEqual(self.device.seeks[0], 34 - 12.8 - 0.4, delta=0.1)
+        cast.seek(20.3)
+        self.assertEqual(self.device.loaded[-1][1], 20.3)
+        self.assertTrue(song.segments[0].skipped)
+        self.assertFalse(cast._held)
+        self.device.now = 50
+        self.assertEqual(cast.media_status.adjusted_current_time, 50)
 
     def assert_continuous(self, old, cut, clip, new):
         # As a player hears it: one stream of AAC frames, from the three of them.

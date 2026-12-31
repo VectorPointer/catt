@@ -286,6 +286,10 @@ extension:
   media keys).
 - `off`: ignore it.
 
+When playing a queue (a playlist or `--autoplay`), `auto` segments are not even sent: the video
+goes on without them, with no seek or pause. Press "previous" right after one (within
+15 seconds) to watch it.
+
 By default sponsors are `auto` and every other category is `manual`:
 
     catt cast -H --sponsorblock --sb-actions "selfpromo=auto,filler=off" URL
