@@ -49,6 +49,8 @@ from .hq_stream import _HLSFileHandler
 # A seek is only trusted to have worked if it lands this close, this soon.
 SEEK_TOLERANCE = 8
 SEEK_TIMEOUT = 5
+# What a seek that has to load the video again may take.
+RELOAD_TIMEOUT = 20
 # How much of the stream the device is given in advance. It downloads some 10 seconds
 # ahead, and looks for news every few seconds.
 AHEAD = 24
@@ -559,6 +561,7 @@ class _Listener:
         self._listener.new_media_status(self._joined.translate(status))
 
     def load_media_failed(self, queue_item_id, error_code):
+        self._joined.load_failed()
         self._listener.load_media_failed(queue_item_id, error_code)
 
 
@@ -601,6 +604,8 @@ class JoinedCast:
         self._hurrying = None
         # Where a seek should land, until it does.
         self._target = None
+        # Where it is being loaded again, and until when to wait for it.
+        self._reloading = None
         self._load_options = {}
 
     def add_media_listener(self, listener):
@@ -653,6 +658,10 @@ class JoinedCast:
 
     def translate(self, status):
         with self._lock:
+            if self._reloading and status is not None:
+                state = self._reload_state(status)
+                if state:
+                    return state
             if not self._url or status is None or status.content_id != self._url:
                 return status
             part = self._parts[self._current]
@@ -672,6 +681,34 @@ class JoinedCast:
                 duration=part.prepared.stream.duration or part.track.length,
                 current_subtitle_tracks=getattr(status, "current_subtitle_tracks", []),
             )
+
+    def _reload_state(self, status):
+        """What to say while the video is loaded again to seek: at first, the device
+        still tells how the previous load is, or how it ended. None if it is over."""
+        position, deadline = self._reloading
+        url, state = status.content_id, status.player_state
+        if url == self._url:
+            old = state not in BUSY and status.idle_reason not in ("ERROR", "CANCELLED")
+        else:
+            old = url is None or url.startswith(self._base_url)
+        if not old:
+            self._reloading = None
+            return None
+        failed = time.monotonic() > deadline
+        part = self._parts[self._current]
+        return SimpleNamespace(
+            content_id=part.url,
+            player_state="IDLE" if failed else "BUFFERING",
+            idle_reason="ERROR" if failed else None,
+            adjusted_current_time=position,
+            duration=part.prepared.stream.duration or part.track.length,
+            current_subtitle_tracks=getattr(status, "current_subtitle_tracks", []),
+        )
+
+    def load_failed(self):
+        with self._lock:
+            if self._reloading:
+                self._reloading = self._reloading[0], 0
 
     def _time(self, status):
         now = status.adjusted_current_time or 0
@@ -780,6 +817,13 @@ class JoinedCast:
             },
         )
 
+    def _reload(self, part, target):
+        """Seek by loading the video again."""
+        position = max(0, target - part.origin)
+        self._load(part.prepared, position, True, self._load_options)
+        if self._url:
+            self._reloading = position, time.monotonic() + RELOAD_TIMEOUT
+
     def seek(self, position):
         with self._lock:
             asleep = self._asleep
@@ -797,9 +841,7 @@ class JoinedCast:
             if self._reaches(target):
                 self._seek(target)
                 return
-            self._load(
-                part.prepared, max(0, target - part.origin), True, self._load_options
-            )
+            self._reload(part, target)
 
     def _seek(self, target):
         since = time.monotonic()
@@ -844,11 +886,7 @@ class JoinedCast:
                         self._target = None
                         return
                     continue
-                part = self._parts[self._current]
-                self._load(
-                    part.prepared, max(0, moment - part.origin), True,
-                    self._load_options,
-                )  # fmt: skip
+                self._reload(self._parts[self._current], moment)
                 return
 
     # --- the playlist ---

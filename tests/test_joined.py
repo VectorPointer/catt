@@ -38,7 +38,7 @@ class Device:
 
     def __init__(self):
         self.loaded, self.seeks = [], []
-        self.stuck = False
+        self.stuck = self.slow = False
         self.url, self.state, self.now, self.reason = None, "UNKNOWN", 0, None
 
     @property
@@ -60,6 +60,9 @@ class Device:
 
     def play_media_url(self, url, current_time=None, **kwargs):
         self.loaded.append((url, current_time))
+        if self.slow:
+            # Like the real one: it still says how the previous one is.
+            return
         self.url, self.state, self.now = url, "PLAYING", current_time
 
     def seek(self, position):
@@ -288,6 +291,40 @@ class TestJoined(Base):
             self.wait(lambda: len(self.device.loaded) == 3)
         self.assertEqual(self.device.loaded[2][1], 20)
 
+    def test_the_device_takes_a_while_to_load(self):
+        """It isn't taken for another video, nor for the end of this one."""
+        self.cast.load(self.a, 0, join=True)
+        self.device.slow = True
+        self.cast.seek(40)
+        url = self.device.loaded[-1][0]
+        self.assertNotEqual(self.device.url, url)
+
+        def seen():
+            status = self.cast.media_status
+            self.assertEqual(status.content_id, self.a.hq.url)
+            return status.player_state, status.adjusted_current_time
+
+        self.assertEqual(seen(), ("BUFFERING", 40))
+        self.device.state, self.device.reason = "IDLE", "INTERRUPTED"
+        self.assertEqual(seen(), ("BUFFERING", 40))
+        self.device.url = url
+        self.assertEqual(seen(), ("BUFFERING", 40))
+        self.device.state, self.device.reason, self.device.now = "PLAYING", None, 41
+        self.assertEqual(seen(), ("PLAYING", 41))
+
+        # It can't; and another video is not ours.
+        self.device.slow = False
+        self.cast.load(stream(self.folder, "c", [6] * 9), 0, join=True)
+        self.cast.load(self.a, 0, join=True)
+        self.device.slow = True
+        self.cast.seek(40)
+        self.assertEqual(seen(), ("BUFFERING", 40))
+        self.cast.load_failed()
+        self.assertEqual(seen()[0], "IDLE")
+        self.assertEqual(self.cast.media_status.idle_reason, "ERROR")
+        self.device.url = "http://other/"
+        self.assertEqual(self.cast.media_status.content_id, "http://other/")
+
     def test_a_seek_without_answer(self):
         """The queue doesn't wait for it, nor fails: the video is loaded again."""
         answer = threading.Event()
@@ -477,6 +514,30 @@ class TestQueue(Base):
         player.request("next")
         self.wait(lambda: titles == [A, B, C])
         self.assertEqual(len(self.device.loaded) + len(self.device.seeks), 2)
+        self.device.state, self.device.reason = "IDLE", "CANCELLED"
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+
+    def test_skipping_a_long_segment(self):
+        """The device doesn't have what goes after it: it has to load it."""
+        with mock.patch.object(
+            FakePrepared, "segments_of", {A: [(10, 50, "sponsor", "auto")]}
+        ):
+            player, thread, titles = self.player(12)
+            self.wait(lambda: titles == [A])
+        self.device.slow = True
+        self.device.now = 11
+        self.wait(lambda: len(self.device.loaded) == 2)
+        url, position = self.device.loaded[-1]
+        self.assertEqual(position, 50)
+        # Closing everything takes a while.
+        thread.join(1.5)
+        self.assertTrue(thread.is_alive())
+        self.device.slow = False
+        self.device.url, self.device.now = url, 51
+        time.sleep(0.2)
+        self.assertTrue(thread.is_alive())
+        self.assertEqual((titles, len(self.device.loaded)), ([A], 2))
         self.device.state, self.device.reason = "IDLE", "CANCELLED"
         thread.join(5)
         self.assertFalse(thread.is_alive())
